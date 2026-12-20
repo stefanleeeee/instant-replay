@@ -1,0 +1,49 @@
+# Instant Replay
+
+[Русская версия](README.ru.md) · [Build notices](THIRD_PARTY.md)
+
+A portable Windows 11 x64 tray recorder. Keep the last few minutes of a display in RAM and save a clip without stopping capture. No account, game injection or background recording service. A supported hardware encoder is required.
+
+![English settings with the light theme](docs/settings-en.png)
+
+## Use
+
+Extract the complete portable ZIP into a writable folder. Run **InstantReplay.exe** and click its tray icon. On first launch recording and the microphone are off. Recording covers the whole display, including notifications and private windows.
+
+| Default | Action |
+|---|---|
+| Alt+F9 | Start replay or stop and clear the unsaved buffer |
+| Alt+F10 | Save the available replay to `%USERPROFILE%\Videos\Replays` |
+| Alt+F8 | Toggle microphone capture for this session |
+
+Select **Настройки → Язык → English → Сохранить** to switch languages. To rebind a shortcut, focus its box and press a modified letter, number or function key. Saving settings during capture requires confirmation and clears the buffer. The tray shows idle (grey), capturing (green) or error (red). Hover for buffer usage. Diagnostics can export a local report without names or paths.
+
+## Recording
+
+- DXGI Desktop Duplication, D3D11 and WASAPI. Default 120 s at 60 FPS, 25 Mbps. Actual length is limited by available history, keyframes and the memory cap. The RAM estimate covers compressed data. Saves can hold older packets until the writer finishes.
+- Auto tries NVENC, AMF then Intel Quick Sync. Codec selection is explicit. H.264 is the compatibility default. HEVC and AV1 require matching hardware and drivers. No software video encoder fallback. Performance, Balanced and Quality use 15, 25 and 40 Mbps. Custom permits 15–50 Mbps.
+- Matching adapters can use a D3D11 texture path. AMD uses GPU colour conversion. Cross-adapter capture may pass through system memory. Quick Sync currently uses CPU colour conversion to NV12 at the original size. No guarantee of zero-copy or specific game FPS.
+- MP4 or MKV with AAC stereo. Select a mix, separate system and mic, all three, or **Mix / Application / Other apps / Microphone**. For the last mode, enable system sound and enter one executable name, for example `Discord.exe`. Uses [Windows process loopback](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params). The target and its child processes are isolated. The five-track option accepts two executable names separated by a semicolon, for example `cs2.exe;Discord.exe`. It records Mix, App 1, App 2, Other apps and Microphone. Other apps uses active sessions on the default playback endpoint. Newly active sessions can take up to two seconds to be discovered. Protected streams, system sounds without a process ID and apps on other outputs may be absent from that stem. Multiple independent instances may require a different target. A missing target leaves the app track silent. Mute Mix when editing individual tracks.
+- Square capture can carry 16:9 sample aspect metadata. Resolution changes may briefly interrupt capture. Mixed-resolution H.264 clips use in-band parameter sets. Some editors expect constant dimensions. Save before switching displays if required by your editor. HEVC and AV1 playback depends on your player.
+- Optional sign-in startup creates a per-user shortcut. Disable before moving the folder. Capture on launch is a separate option.
+
+## Build locally
+
+Windows x64 with PowerShell 7, CMake 3.22+, curl and tar. Run from the repository root.
+
+```powershell
+./tools/bootstrap.ps1
+./build_release.ps1
+./tools/check-release.ps1
+```
+
+Bootstrap downloads hash-pinned LLVM-MinGW, Ninja and shared FFmpeg development files into ignored project folders. Archived third-party builds can expire. Verify any replacement archive and update hashes and license notices together. Close the running copy before rebuilding. The portable ZIP gets factory settings. The local installation retains its INI.
+
+Use `./build_release.ps1 Debug` for a debug build. Run `InstantReplay.exe --segment-test` from a disposable working directory with a supported GPU to generate a short synthetic clip under `test`. No private display or microphone content is used by this test.
+
+## Releases
+
+CMake defines the product version. GitHub Actions checks Windows builds on pull requests, main and manual dispatch. A matching version tag such as `v1.0.0` prepares a **draft** with ZIP and SHA-256. Review hardware support and corresponding third-party source availability before publishing. No telemetry or automatic updates.
+
+MIT for original project code and icons. See [third-party notices](THIRD_PARTY.md) for library licenses.
+

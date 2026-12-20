@@ -1,0 +1,1094 @@
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <shellapi.h>
+#include <atomic>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <filesystem>
+#include <algorithm>
+#include <memory>
+#include <cmath>
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext_d3d11va.h>
+#include <libswscale/swscale.h>
+#include <libavformat/avformat.h>
+#include <libavutil/opt.h>
+}
+using namespace std;
+namespace fs = std::filesystem;
+wstring ini;
+HWND win;
+atomic_bool live, stopAll, mic, testing;
+atomic_int saves, pending;
+atomic_ulong drops, mb, frames;
+atomic_int aw, ah, sound;
+wstring get(const wchar_t *s, const wchar_t *k, const wchar_t *d = L"") {
+    wchar_t b[2048];
+    GetPrivateProfileStringW(s, k, d, b, 2048, ini.c_str());
+    return b;
+}
+int num(const wchar_t *s, const wchar_t *k, int d, int lo, int hi) {
+    int v = _wtoi(get(s, k, to_wstring(d).c_str()).c_str());
+    return v < lo || v > hi ? d : v;
+}
+bool yes(const wchar_t *s, const wchar_t *k, bool d = false) {
+    return !_wcsicmp(get(s, k, d ? L"true" : L"false").c_str(), L"true");
+}
+#include <source_location>
+void check(long r, source_location loc = source_location::current()) {
+    if (r < 0) {
+        fprintf(stderr, "Error 0x%08lx at line %u\n", r, loc.line());
+        throw r;
+    }
+}
+template <class T> struct Com {
+    T *p = nullptr;
+    ~Com() { reset(); }
+    void reset() {
+        if (p)
+            p->Release();
+        p = nullptr;
+    }
+    T *operator->() { return p; }
+};
+int64_t us() {
+    LARGE_INTEGER t, f;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    return t.QuadPart / f.QuadPart * 1000000 + t.QuadPart % f.QuadPart * 1000000 / f.QuadPart;
+}
+struct Screen {
+    Com<ID3D11Device> d;
+    Com<ID3D11DeviceContext> c;
+    Com<IDXGIOutputDuplication> dup;
+    Com<ID3D11Texture2D> tex;
+    Com<ID3D11Texture2D> vpSource;
+    Com<ID3D11VideoProcessorInputView> vpView;
+    Com<ID3D11VideoDevice> videoDevice;
+    Com<ID3D11VideoContext> videoContext;
+    Com<ID3D11VideoProcessorEnumerator> enumVP;
+    Com<ID3D11VideoProcessor> processor;
+    void initVP() {
+        check(d->QueryInterface(IID_PPV_ARGS(&videoDevice.p)));
+        check(c->QueryInterface(IID_PPV_ARGS(&videoContext.p)));
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
+        desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        desc.InputWidth = desc.OutputWidth = w;
+        desc.InputHeight = desc.OutputHeight = h;
+        desc.InputFrameRate = desc.OutputFrameRate = {60, 1};
+        desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        check(videoDevice->CreateVideoProcessorEnumerator(&desc, &enumVP.p));
+        check(videoDevice->CreateVideoProcessor(enumVP.p, 0, &processor.p));
+        videoContext->VideoProcessorSetStreamAutoProcessingMode(processor.p, 0, FALSE);
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        check(d->CreateTexture2D(&td, nullptr, &vpSource.p));
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
+        in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        check(videoDevice->CreateVideoProcessorInputView(vpSource.p, enumVP.p, &in, &vpView.p));
+    }
+    void transfer(AVFrame *f, ID3D11Texture2D *source) {
+        auto dest = (ID3D11Texture2D *)f->data[0];
+        auto slice = UINT((uintptr_t)f->data[1]);
+        if (!processor.p) {
+            c->CopySubresourceRegion(dest, slice, 0, 0, 0, source, 0, nullptr);
+            return;
+        }
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
+        out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        Com<ID3D11VideoProcessorOutputView> ov;
+        c->CopyResource(vpSource.p, source);
+        check(videoDevice->CreateVideoProcessorOutputView(dest, enumVP.p, &out, &ov.p));
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = vpView.p;
+        check(videoContext->VideoProcessorBlt(processor.p, ov.p, 0, 1, &stream));
+    }
+    AVBufferRef *gpu = nullptr;
+    UINT vendor = 0;
+    int w = 1080, h = 1080;
+    bool mapped = false;
+    void init() {
+        if (testing)
+            return;
+        Com<IDXGIFactory1> f;
+        check(CreateDXGIFactory1(IID_PPV_ARGS(&f.p)));
+        auto selected = get(L"Capture", L"Display", L"Primary");
+        for (UINT i = 0;; i++) {
+            Com<IDXGIAdapter1> a;
+            check(f->EnumAdapters1(i, &a.p));
+            for (UINT j = 0;; j++) {
+                Com<IDXGIOutput> o;
+                if (FAILED(a->EnumOutputs(j, &o.p)))
+                    break;
+                DXGI_OUTPUT_DESC od{};
+                o->GetDesc(&od);
+                if (!od.AttachedToDesktop)
+                    continue;
+                if (selected == L"Primary" ? (od.DesktopCoordinates.left || od.DesktopCoordinates.top)
+                                           : selected != od.DeviceName)
+                    continue;
+                DXGI_ADAPTER_DESC1 adapter{};
+                a->GetDesc1(&adapter);
+                vendor = adapter.VendorId;
+                Com<IDXGIOutput1> out;
+                check(o->QueryInterface(IID_PPV_ARGS(&out.p)));
+                check(D3D11CreateDevice(a.p, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                                        &d.p, nullptr, &c.p));
+                check(out->DuplicateOutput(d.p, &dup.p));
+                DXGI_OUTDUPL_DESC dd{};
+                dup->GetDesc(&dd);
+                w = dd.ModeDesc.Width;
+                h = dd.ModeDesc.Height;
+                return;
+            }
+        }
+    }
+    void ensureStaging() {
+        if (tex.p)
+            return;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        check(d->CreateTexture2D(&td, nullptr, &tex.p));
+    }
+    ~Screen() {
+        if (mapped && !gpu)
+            c->Unmap(tex.p, 0);
+    }
+    bool read(AVFrame *v, int tick) {
+        if (testing) {
+            if (!v->data[0]) {
+                check(av_frame_get_buffer(v, 32));
+                for (int y = 0; y < h; y++)
+                    for (int x = 0; x < w; x++)
+                        ((unsigned *)(v->data[0] + y * v->linesize[0]))[x] = (x / 135 + 8) * 0x101621;
+            }
+            memset(v->data[0] + (tick % h) * v->linesize[0], tick / h % 2 ? 80 : 240, w * 4);
+            return true;
+        }
+        Com<IDXGIResource> r;
+        DXGI_OUTDUPL_FRAME_INFO info{};
+        auto hr = dup->AcquireNextFrame(0, &info, &r.p);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+            return mapped;
+        check(hr);
+        if (!mapped || info.LastPresentTime.QuadPart) {
+            Com<ID3D11Texture2D> src;
+            check(r->QueryInterface(IID_PPV_ARGS(&src.p)));
+            if (gpu) {
+                av_frame_unref(v);
+                check(av_hwframe_get_buffer(gpu, v, 0));
+                transfer(v, src.p);
+                check(dup->ReleaseFrame());
+                mapped = true;
+                return true;
+            }
+            if (mapped) {
+                c->Unmap(tex.p, 0);
+                mapped = false;
+            }
+            ensureStaging();
+            c->CopyResource(tex.p, src.p);
+            check(dup->ReleaseFrame());
+            D3D11_MAPPED_SUBRESOURCE m{};
+            check(c->Map(tex.p, 0, D3D11_MAP_READ, 0, &m));
+            mapped = true;
+            v->data[0] = (uint8_t *)m.pData;
+            v->linesize[0] = m.RowPitch;
+        } else
+            check(dup->ReleaseFrame());
+        return true;
+    }
+};
+#include "process_audio.inc"
+struct Input {
+    Com<IAudioClient> a;
+    Com<IAudioCaptureClient> cap;
+    deque<float> q;
+    int64_t next = 0;
+    float gain = 1;
+    void close() {
+        cap.reset();
+        a.reset();
+        q.clear();
+    }
+    void open(bool m, DWORD pid, bool exclude) {
+        if (pid)
+            processClient(&a.p, pid, exclude);
+        else {
+            Com<IMMDeviceEnumerator> e;
+            Com<IMMDevice> d;
+            check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&e.p)));
+            auto id = get(L"Audio", m ? L"MicrophoneDevice" : L"SystemDevice", L"Default");
+            if (id == L"Default")
+                check(e->GetDefaultAudioEndpoint(m ? eCapture : eRender, eConsole, &d.p));
+            else
+                check(e->GetDevice(id.c_str(), &d.p));
+            check(d->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&a.p));
+        }
+        WAVEFORMATEX fmt{3, 2, 48000, 384000, 8, 32, 0};
+        check(a->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | (m ? 0 : AUDCLNT_STREAMFLAGS_LOOPBACK),
+                            2000000, 0, &fmt, nullptr));
+        check(a->GetService(IID_PPV_ARGS(&cap.p)));
+        check(a->Start());
+        gain = num(L"Audio", m ? L"MicVolume" : L"SystemVolume", 100, 0, 200) / 100.f;
+    }
+    void poll(bool enabled, bool m, int64_t now, DWORD pid = 0, bool exclude = false) {
+        if (!enabled) {
+            if (a.p)
+                close();
+            return;
+        }
+        try {
+            if (!cap.p) {
+                if (now < next)
+                    return;
+                open(m, pid, exclude);
+            }
+            for (;;) {
+                BYTE *b;
+                UINT32 n;
+                DWORD flags;
+                auto hr = cap->GetBuffer(&b, &n, &flags, nullptr, nullptr);
+                if (hr == AUDCLNT_S_BUFFER_EMPTY)
+                    break;
+                check(hr);
+                if (flags & AUDCLNT_BUFFERFLAGS_SILENT)
+                    q.insert(q.end(), 2 * n, 0.f);
+                else
+                    q.insert(q.end(), (float *)b, (float *)b + 2 * n);
+                check(cap->ReleaseBuffer(n));
+                while (q.size() > 9600)
+                    q.pop_front();
+            }
+        } catch (long) {
+            close();
+            next = now + 2000000;
+        }
+    }
+    float pop() {
+        if (q.empty())
+            return 0;
+        float v = q.front();
+        q.pop_front();
+        return v * gain;
+    }
+};
+#include "sessions.inc"
+using Packet = shared_ptr<AVPacket>;
+using Params = shared_ptr<AVCodecParameters>;
+struct Codec {
+    AVCodecContext *c = nullptr;
+    AVFrame *f = av_frame_alloc();
+    ~Codec() {
+        avcodec_free_context(&c);
+        av_frame_free(&f);
+    }
+    void init(const char *name) {
+        auto enc = avcodec_find_encoder_by_name(name);
+        if (!enc)
+            throw -1L;
+        c = avcodec_alloc_context3(enc);
+        c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    }
+    Params params() {
+        Params p(avcodec_parameters_alloc(), [](auto *p) { avcodec_parameters_free(&p); });
+        check(avcodec_parameters_from_context(p.get(), c));
+        return p;
+    }
+};
+#include "video.inc"
+struct Job {
+    Params video, audio;
+    deque<Packet> packets;
+    fs::path dir;
+    int fps;
+    int tracks;
+    bool mkv;
+    int64_t start;
+    void write(const deque<Job> &chunks) {
+
+        fs::create_directories(dir);
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        wchar_t name[120];
+        swprintf_s(name, L"Replay_%04d-%02d-%02d_%02d-%02d-%02d", t.wYear, t.wMonth, t.wDay, t.wHour,
+                   t.wMinute, t.wSecond);
+        fs::path path, tmp;
+        for (int i = 0;; i++) {
+            path = dir / (wstring(name) + (i ? L"_" + to_wstring(i) : L"") + (mkv ? L".mkv" : L".mp4"));
+            tmp = path;
+            tmp += L".part";
+            if (!fs::exists(path) && !fs::exists(tmp))
+                break;
+        }
+        AVFormatContext *o = nullptr;
+        check(avformat_alloc_output_context2(&o, nullptr, mkv ? "matroska" : "mp4", nullptr));
+        try {
+            for (int index = 0; index <= tracks; index++) {
+                auto p = index ? audio : video;
+                auto s = avformat_new_stream(o, nullptr);
+                check(avcodec_parameters_copy(s->codecpar, p.get()));
+                if (index) {
+                    static const char *stems[] = {"", "Mix", "App 1", "App 2", "Other apps", "Microphone"};
+                    const char *label = tracks == 5                                  ? stems[index]
+                                        : tracks == 4                                ? (index == 1   ? "Mix"
+                                                                                        : index == 2 ? "Application"
+                                                                                        : index == 3 ? "Other apps"
+                                                                                                     : "Microphone")
+                                        : tracks == 1 || (tracks == 3 && index == 1) ? "Mix"
+                                        : index == tracks                            ? "Microphone"
+                                                                                     : "System";
+                    av_dict_set(&s->metadata, "title", label, 0);
+                    av_dict_set(&s->metadata, "handler_name", label, 0);
+                    s->disposition = index == 1 ? AV_DISPOSITION_DEFAULT : 0;
+                }
+                s->time_base = {1, s->index ? 48000 : fps};
+                if (!index && !mkv && chunks.size() > 1 && video->codec_id == AV_CODEC_ID_H264)
+                    s->codecpar->codec_tag = MKTAG('a', 'v', 'c', '3');
+                if (!s->index) {
+                    bool mixed = any_of(chunks.begin(), chunks.end(), [&](const Job &other) {
+                        return other.video->width != video->width || other.video->height != video->height;
+                    });
+                    s->sample_aspect_ratio = s->codecpar->sample_aspect_ratio =
+                        mixed ? AVRational{0, 1} : p->sample_aspect_ratio;
+                    s->avg_frame_rate = {fps, 1};
+                }
+            }
+            check(avio_open(&o->pb, (const char *)tmp.u8string().c_str(), AVIO_FLAG_WRITE));
+            check(avformat_write_header(o, nullptr));
+            int64_t offset = 0;
+            for (auto &clip : chunks) {
+                auto base = clip.packets.front()->pts;
+                int64_t length = 0;
+                for (auto &p : clip.packets) {
+                    AVPacket pkt{};
+                    if (&clip != this && p == clip.packets.front() && clip.video->extradata_size > 0) {
+                        int n = clip.video->extradata_size;
+                        check(av_new_packet(&pkt, n + p->size));
+                        memcpy(pkt.data, clip.video->extradata, n);
+                        memcpy(pkt.data + n, p->data, p->size);
+                        check(av_packet_copy_props(&pkt, p.get()));
+                    } else
+                        check(av_packet_ref(&pkt, p.get()));
+                    int i = pkt.stream_index;
+                    AVRational tb{1, i ? 48000 : fps};
+                    if (!i)
+                        length = max<int64_t>(length, pkt.pts - base + 1);
+                    pkt.pts = pkt.dts = pkt.pts - av_rescale_q(base, {1, fps}, tb);
+                    if (pkt.pts < 0) {
+                        av_packet_unref(&pkt);
+                        continue;
+                    }
+                    pkt.pts += av_rescale_q(offset, {1, fps}, tb);
+                    pkt.dts = pkt.pts;
+                    if (!i && !pkt.duration)
+                        pkt.duration = 1;
+                    av_packet_rescale_ts(&pkt, tb, o->streams[i]->time_base);
+                    check(av_interleaved_write_frame(o, &pkt));
+                }
+                offset += length;
+            }
+            check(av_write_trailer(o));
+            check(avio_closep(&o->pb));
+            check(MoveFileW(tmp.c_str(), path.c_str()) ? 0 : -1);
+        } catch (...) {
+            avio_closep(&o->pb);
+            avformat_free_context(o);
+            DeleteFileW(tmp.c_str());
+            throw;
+        }
+        avformat_free_context(o);
+    }
+};
+mutex lockJobs;
+condition_variable ready;
+deque<deque<Job>> jobs;
+void writer() {
+    for (;;) {
+        unique_lock l(lockJobs);
+        ready.wait(l, [] { return stopAll || !jobs.empty(); });
+        if (jobs.empty())
+            return;
+        auto j = std::move(jobs.front());
+        jobs.pop_front();
+        l.unlock();
+        bool ok = true;
+        try {
+            j.front().write(j);
+        } catch (...) {
+            ok = false;
+        }
+        PostMessage(win, WM_APP + 2, ok, 0);
+        pending--;
+    }
+}
+atomic_long err;
+thread_local const char *stage = "start";
+void eventLog(const char *event, long code) {
+    auto path = fs::path(ini).parent_path() / L"InstantReplay.log";
+    error_code ec;
+    auto size = fs::file_size(path, ec);
+    FILE *log = _wfopen(path.c_str(), !ec && size > 262144 ? L"w" : L"a");
+    if (!log)
+        return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    fprintf(log, "%04d-%02d-%02d %02d:%02d:%02d.%03d %s %s 0x%08lX desktop=%dx%d capture=%dx%d\n", t.wYear,
+            t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, event, stage, code,
+            GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), aw.load(), ah.load());
+    fclose(log);
+}
+fs::path outputFolder() {
+    wchar_t dir[4096];
+    ExpandEnvironmentStringsW(get(L"Replay", L"OutputDirectory", L"%USERPROFILE%\\Videos\\Replays").c_str(),
+                              dir, 4096);
+    return fs::path(dir);
+}
+bool shortTest = false, cycleTest = false;
+atomic_int buffered, actualFps;
+struct History {
+    deque<Job> clips;
+    size_t bytes = 0;
+    void trim(int64_t cutoff, size_t limit) {
+        while (!clips.empty()) {
+            auto &clip = clips.front();
+            auto &q = clip.packets;
+            while (!q.empty()) {
+                auto &p = q.front();
+                if (!p->stream_index && (p->flags & AV_PKT_FLAG_KEY) && bytes <= limit &&
+                    clip.start + p->pts * 1000000 / clip.fps >= cutoff)
+                    break;
+                bytes -= p->size;
+                q.pop_front();
+            }
+            if (!q.empty())
+                break;
+            clips.pop_front();
+        }
+        mb = bytes >> 20;
+        buffered = clips.empty() ? 0
+                                 : int((us() - clips.front().start) / 1000000 -
+                                       clips.front().packets.front()->pts / clips.front().fps);
+    }
+    void save() {
+        if (saves <= 0 || clips.empty())
+            return;
+        saves--;
+        if (pending >= 3) {
+            PostMessage(win, WM_APP + 2, 0, 0);
+            return;
+        }
+        auto snapshot = clips;
+        {
+            lock_guard l(lockJobs);
+            jobs.push_back(std::move(snapshot));
+            pending++;
+        }
+        ready.notify_one();
+    }
+};
+void record(History &history) {
+    stage = "DXGI-init";
+    aw = ah = 0;
+    Screen sc;
+    sc.init();
+    if (shortTest && history.clips.size() == 1)
+        sc.w = 1920;
+    aw = sc.w;
+    ah = sc.h;
+    stage = "video-init";
+    int fps = num(L"Capture", L"FPS", 60, 1, 60), sec = num(L"Replay", L"DurationSeconds", 120, 1, 600);
+    size_t limit = size_t(num(L"Replay", L"MaxBufferMB", 512, 16, 4096)) << 20;
+    Codec v, audio[5];
+    int tracks = num(L"Audio", L"Tracks", 1, 1, 5);
+    bool mkv = !_wcsicmp(get(L"Replay", L"OutputFormat").c_str(), L"MKV");
+    VideoPath path;
+    path.init(sc, v, fps);
+    auto input = path.convert ? path.source : v.f;
+    stage = "AAC-init";
+    for (int n = 0; n < tracks; ++n) {
+        auto &a = audio[n];
+        a.init("aac");
+        auto ac = a.c;
+        ac->sample_fmt = AV_SAMPLE_FMT_FLTP;
+        ac->sample_rate = 48000;
+        ac->time_base = {1, 48000};
+        ac->bit_rate = num(L"Audio", L"BitrateKbps", 192, 64, 320) * 1000;
+        av_channel_layout_default(&ac->ch_layout, 2);
+        check(avcodec_open2(ac, nullptr, nullptr));
+        auto af = a.f;
+        af->format = ac->sample_fmt;
+        af->sample_rate = 48000;
+        af->nb_samples = 1024;
+        av_channel_layout_default(&af->ch_layout, 2);
+        check(av_frame_get_buffer(af, 0));
+    }
+    Input sys, m, app;
+    AppSessions sessions;
+    DWORD pid = 0;
+    int64_t refresh = 0;
+    auto executable = get(L"Audio", L"Application");
+    auto split = executable.find(L';');
+    wstring secondName;
+    if (tracks == 5 && split != wstring::npos) {
+        secondName = executable.substr(split + 1);
+        executable.resize(split);
+    }
+    bool systemOn = yes(L"Audio", L"SystemAudio", true);
+    auto videoParams = v.params(), audioParams = audio[0].params();
+    auto dir = testing ? fs::path(L"test") : outputFolder();
+    int64_t start = us(), tick = 0, sample = 0;
+    bool started = false;
+    auto encode = [&](Codec &enc, int i) {
+        check(avcodec_send_frame(enc.c, enc.f));
+        for (;;) {
+            Packet p(av_packet_alloc(), [](auto *p) { av_packet_free(&p); });
+            int r = avcodec_receive_packet(enc.c, p.get());
+            if (r == AVERROR(EAGAIN))
+                break;
+            check(r);
+            p->stream_index = i;
+            if (!started) {
+                if (i || !(p->flags & AV_PKT_FLAG_KEY))
+                    continue;
+                history.clips.push_back({videoParams, audioParams, {}, dir, fps, tracks, mkv, start});
+                started = true;
+            }
+            history.bytes += p->size;
+            history.clips.back().packets.push_back(p);
+        }
+    };
+    while (live) {
+        auto now = us();
+        auto wait = start + tick * 1000000 / fps - now;
+        if (wait > 0) {
+            this_thread::sleep_for(chrono::microseconds(wait));
+            continue;
+        }
+        auto actual = (now - start) * fps / 1000000;
+        if (actual > tick) {
+            drops += actual - tick;
+            tick = actual;
+        }
+        stage = "DXGI-frame";
+        if (!sc.read(input, int(tick))) {
+            Sleep(10);
+            start = us();
+            tick = 0;
+            continue;
+        }
+        if (shortTest && tick < fps + 3)
+            memset(input->data[0], tick < fps ? 0 : 255, input->linesize[0] * sc.h);
+        stage = "video-frame";
+        path.prepare(v.f);
+        v.f->pts = tick;
+        encode(v, 0);
+        frames++;
+        if (err.exchange(0))
+            PostMessage(win, WM_APP + 4, 0, 0);
+        if (!tick)
+            eventLog("ready", 0);
+        stage = "audio";
+        if (tracks >= 4 && systemOn && !testing && now >= refresh) {
+            auto found = processTree(executable);
+            if (found != pid) {
+                sys.close();
+                app.close();
+                pid = found;
+            }
+            if (tracks == 5)
+                sessions.refresh(pid, processTree(secondName));
+            refresh = now + 2000000;
+        }
+        sys.poll(!testing && systemOn, false, now, tracks == 5 ? 0 : pid, true);
+        if (tracks == 5 && !testing && systemOn)
+            sessions.poll(now);
+        app.poll(!testing && systemOn && pid, false, now, pid);
+        m.poll(!testing && mic, true, now);
+        sound = (sys.cap.p ? 1 : 0) + (m.cap.p ? 2 : 0) + (app.cap.p ? 4 : 0);
+        while (sample + 1024 <= (tick + 1) * 48000 / fps) {
+            for (int n = 0; n < tracks; n++) {
+                auto f = audio[n].f;
+                check(av_frame_make_writable(f));
+                f->pts = sample;
+            }
+            for (int k = 0; k < 1024; k++)
+                for (int j = 0; j < 2; j++) {
+                    float left = shortTest && sample + k < 48000 ? 0
+                                 : testing                       ? float(.1 * sin((sample + k) * .0576))
+                                                                 : sys.pop();
+                    float isolated = tracks < 4 ? 0
+                                     : testing  ? float(.08 * sin((sample + k) * .1728))
+                                                : app.pop();
+                    float chat = tracks != 5 ? 0
+                                 : testing   ? float(.05 * sin((sample + k) * .251))
+                                             : sessions.second.pop();
+                    float others = tracks != 5 ? 0
+                                   : testing   ? float(.06 * sin((sample + k) * .355))
+                                               : sessions.pop();
+                    float voice = shortTest && sample + k < 48000 ? 0
+                                  : testing                       ? float(.1 * sin((sample + k) * .1152))
+                                                                  : m.pop();
+                    for (int n = 0; n < tracks; n++) {
+                        float val = tracks == 5   ? (n == 0   ? left + voice
+                                                     : n == 1 ? isolated
+                                                     : n == 2 ? chat
+                                                     : n == 3 ? others
+                                                              : voice)
+                                    : tracks == 4 ? (n == 0   ? clamp(left + isolated + voice, -1.f, 1.f)
+                                                     : n == 1 ? isolated
+                                                     : n == 2 ? left
+                                                              : voice)
+                                    : tracks == 1 || (tracks == 3 && n == 0) ? clamp(left + voice, -1.f, 1.f)
+                                    : n == tracks - 1                        ? voice
+                                                                             : left;
+                        ((float *)audio[n].f->data[j])[k] = clamp(val, -1.f, 1.f);
+                    }
+                }
+            for (int n = 0; n < tracks; n++)
+                encode(audio[n], n + 1);
+            sample += 1024;
+        }
+        history.trim(now - (sec + 1) * 1000000LL, limit);
+        if (history.clips.empty())
+            started = false;
+        if (cycleTest && tick >= fps * 2) {
+            live = false;
+            break;
+        }
+        if (shortTest && tick >= fps * 2) {
+            if (history.clips.size() < 3) {
+                stage = "simulated-mode-change";
+                throw long(DXGI_ERROR_ACCESS_LOST);
+            }
+            saves++;
+            live = false;
+        } else if (testing && !win && (tick == fps * 3 || tick == fps * 4 || tick >= fps * 121)) {
+            saves++;
+            if (tick >= fps * 121)
+                live = false;
+        }
+        history.save();
+        tick++;
+    }
+}
+
+void worker() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    timeBeginPeriod(1);
+    History history;
+    int failures = 0, simulated = 0;
+    while (live) {
+        auto before = frames.load();
+        try {
+            record(history);
+        } catch (long r) {
+            err = r;
+        } catch (...) {
+            err = -1;
+        }
+        if (frames != before)
+            failures = 0;
+        if (err) {
+            history.trim(us() - (num(L"Replay", L"DurationSeconds", 120, 1, 600) + 1) * 1000000LL, SIZE_MAX);
+            history.save();
+            sound = 0;
+            if (++failures <= 3 || failures % 30 == 0)
+                eventLog("failed", err);
+        }
+        if (testing && (!shortTest || err != DXGI_ERROR_ACCESS_LOST || ++simulated >= 3))
+            break;
+        if (err) {
+            if (failures == 3)
+                PostMessage(win, WM_APP + 3, 0, 0);
+            for (int i = 0; i < (failures < 3 ? 2 : 20) && live; i++)
+                Sleep(100);
+        }
+    }
+    timeEndPeriod(1);
+    CoUninitialize();
+}
+int probe() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    int result = 0;
+    try {
+        Screen screen;
+        screen.init();
+        Codec pic;
+        pic.f->format = AV_PIX_FMT_BGRA;
+        pic.f->width = screen.w;
+        pic.f->height = screen.h;
+        Input input;
+        input.open(false, 0, false);
+        HWND h = CreateWindowW(L"STATIC", L"", WS_POPUP | SS_WHITERECT, 24, 24, 96, 96, nullptr, nullptr,
+                               GetModuleHandle(nullptr), nullptr);
+        SetWindowPos(h, HWND_TOPMOST, 24, 24, 96, 96, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        UpdateWindow(h);
+        MessageBeep(MB_OK);
+        for (int i = 0; i < 90; i++) {
+            Sleep(16);
+            if (screen.read(pic.f, i) &&
+                (*(unsigned *)(pic.f->data[0] + 48 * pic.f->linesize[0] + 48 * 4) & 0xffffff) == 0xffffff)
+                result |= 1;
+            input.poll(true, false, us());
+            if (input.cap.p)
+                result |= 2;
+            while (!input.q.empty())
+                if (abs(input.pop()) > .0001f)
+                    result |= 4;
+        }
+        DestroyWindow(h);
+    } catch (long r) {
+        result = r;
+    }
+    CoUninitialize();
+    return result;
+}
+thread capture;
+#include "ui.inc"
+NOTIFYICONDATAW icon{};
+UINT taskbar;
+void notify(const wchar_t *s) {
+    icon.uFlags = NIF_INFO;
+    wcscpy_s(icon.szInfoTitle, L"Instant Replay");
+    wcscpy_s(icon.szInfo, s);
+    Shell_NotifyIconW(NIM_MODIFY, &icon);
+}
+void tip(DWORD action = NIM_MODIFY) {
+    icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    icon.hIcon = LoadIconW(GetModuleHandle(nullptr), MAKEINTRESOURCEW(!live ? 2 : err ? 3 : 1));
+    swprintf_s(icon.szTip, L"Instant Replay • %ls • %d s / %lu MiB",
+               !live ? tr(L"Выключено", L"Idle")
+               : err ? tr(L"Ошибка", L"Error")
+               : mic ? tr(L"Запись + микрофон", L"Recording + mic")
+                     : tr(L"Запись", L"Recording"),
+               buffered.load(), mb.load());
+    Shell_NotifyIconW(action, &icon);
+}
+void toggle() {
+    if (live) {
+        live = false;
+        capture.join();
+        saves = 0;
+        mb = 0;
+        sound = 0;
+        buffered = 0;
+    } else {
+        live = true;
+        err = 0;
+        frames = drops = 0;
+        capture = thread(worker);
+    }
+    tip();
+}
+#include "settings.inc"
+LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == taskbar && taskbar) {
+        tip(NIM_ADD);
+        return 0;
+    }
+    switch (msg) {
+    case WM_APP + 1:
+        if (l == WM_RBUTTONUP || l == WM_LBUTTONUP) {
+            HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, live ? 0 : MF_GRAYED, 1, tr(L"Сохранить повтор", L"Save replay"));
+            AppendMenuW(menu, 0, 2,
+                        live ? tr(L"Остановить мгновенный повтор", L"Stop replay")
+                             : tr(L"Начать мгновенный повтор", L"Start replay"));
+            AppendMenuW(menu, mic ? MF_CHECKED : 0, 3,
+                        mic ? tr(L"Выключить микрофон", L"Mute microphone")
+                            : tr(L"Включить микрофон", L"Enable microphone"));
+            AppendMenuW(menu, 0, 8, tr(L"Открыть папку с повторами", L"Open replay folder"));
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, 0, 4, tr(L"Настройки…", L"Settings…"));
+
+            AppendMenuW(menu, 0, 6, tr(L"Диагностика", L"Diagnostics"));
+            AppendMenuW(menu, 0, 7, tr(L"Выход", L"Exit"));
+            POINT p;
+            GetCursorPos(&p);
+            SetForegroundWindow(h);
+            int id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, h, nullptr);
+            DestroyMenu(menu);
+            if (id)
+                PostMessage(h, WM_COMMAND, id, 0);
+        }
+        return 0;
+    case WM_APP + 2:
+        if (!w)
+            notify(tr(L"Не удалось сохранить повтор. Проверьте папку, место и очередь.",
+                      L"Save failed. Check the folder, free space and queue."));
+        else {
+            if (yes(L"General", L"SoundNotifications", true))
+                MessageBeep(MB_OK);
+        }
+        return 0;
+    case WM_APP + 4:
+        tip();
+        return 0;
+    case WM_APP + 3:
+        if (err) {
+            tip();
+            notify(tr(L"Запись прервана. Повтор через 2 с. Подробности в InstantReplay.log",
+                      L"Capture interrupted. Retrying in 2 s. Check InstantReplay.log."));
+        }
+        return 0;
+    case WM_HOTKEY:
+    case WM_COMMAND:
+        switch (w) {
+        case 1:
+            if (live && saves < 3)
+                saves++;
+            else
+                notify(!live ? tr(L"Сначала включите мгновенный повтор через трей или горячую клавишу.",
+                                  L"Start buffering from the tray or use the shortcut first.")
+                             : tr(L"Буфер недоступен", L"Buffer unavailable"));
+            break;
+        case 2:
+            toggle();
+            break;
+        case 3:
+            mic = !mic;
+            tip();
+            break;
+        case 4:
+            DialogBoxW(GetModuleHandle(nullptr), MAKEINTRESOURCEW(101), h, settings);
+            break;
+
+        case 6:
+            diagnostics(h);
+            break;
+        case 8: {
+            auto dir = outputFolder();
+            error_code ec;
+            fs::create_directories(dir, ec);
+            if (ec || (INT_PTR)ShellExecuteW(h, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL) <= 32)
+                notify(tr(L"Не удалось открыть папку с повторами", L"Cannot open the replay folder"));
+            break;
+        }
+        case 7:
+            PostQuitMessage(0);
+            break;
+        }
+        return 0;
+    case WM_TIMER:
+        if (w == 43) {
+            sampleStats();
+            if (live)
+                tip();
+        }
+        if (w == 42)
+            PostQuitMessage(0);
+        return 0;
+    case WM_CLOSE:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
+    wchar_t file[MAX_PATH];
+    GetModuleFileNameW(nullptr, file, MAX_PATH);
+    ini = (fs::path(file).parent_path() / L"config.ini").wstring();
+    if (wstring(args) == L"--cycle-test") {
+        cycleTest = testing = true;
+        for (int i = 0; i < 3; i++) {
+            live = true;
+            frames = drops = 0;
+            thread t(worker);
+            t.join();
+            if (err)
+                return err;
+            char result[100];
+            sprintf_s(result, "released frames=%lu missed=%lu", frames.load(), drops.load());
+            eventLog(result, 0);
+            Sleep(500);
+        }
+        return 0;
+    }
+    if (wstring(args) == L"--gpu-test") {
+        try {
+            Screen sc;
+            sc.init();
+            Codec video;
+            VideoPath path;
+            path.init(sc, video, 60);
+            if (!sc.gpu)
+                return 3;
+            auto pixels = make_unique<unsigned[]>(size_t(sc.w) * sc.h);
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = sc.w;
+            td.Height = sc.h;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.MipLevels = td.SampleDesc.Count = td.ArraySize = 1;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            Com<ID3D11Texture2D> src;
+            check(sc.d->CreateTexture2D(&td, nullptr, &src.p));
+            int count = 0;
+            for (int i = 0; i < 40; i++) {
+                auto f = video.f;
+                av_frame_unref(f);
+                check(av_hwframe_get_buffer(sc.gpu, f, 0));
+                sc.c->UpdateSubresource(src.p, 0, nullptr, pixels.get(), sc.w * 4, 0);
+                sc.transfer(f, src.p);
+                f->pts = i;
+                check(avcodec_send_frame(video.c, f));
+                AVPacket pkt{};
+                while (avcodec_receive_packet(video.c, &pkt) >= 0) {
+                    count++;
+                    av_packet_unref(&pkt);
+                }
+            }
+            return count ? 0 : 4;
+        } catch (long e) {
+            return e;
+        }
+    }
+    if (wstring(args) == L"--display-test") {
+        try {
+            for (int i = 0; i < 3; i++) {
+                Screen sc;
+                sc.init();
+                aw = sc.w;
+                ah = sc.h;
+                stage = "DXGI-open";
+                eventLog("ready", 0);
+            }
+            return 0;
+        } catch (long r) {
+            eventLog("failed", r);
+            return r;
+        }
+    }
+    if (wstring(args) == L"--probe")
+        return probe();
+    if (wstring(args) == L"--audio-test") {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        int status = 0;
+        try {
+            Input source;
+            source.open(false, GetCurrentProcessId(), false);
+            PlaySoundW(L"tone.wav", nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+            for (int i = 0; i < 90; i++) {
+                Sleep(15);
+                source.poll(true, false, us(), GetCurrentProcessId());
+                while (!source.q.empty())
+                    if (abs(source.pop()) > .0001f)
+                        status = 1;
+            }
+        } catch (long e) {
+            CoUninitialize();
+            return e;
+        }
+        CoUninitialize();
+        return status ? 0 : 1;
+    }
+    if (wstring(args) == L"--preview-en" || wstring(args) == L"--preview-ru") {
+        english = wstring(args) == L"--preview-en";
+        dark = !english;
+        HWND preview = CreateDialogW(inst, MAKEINTRESOURCEW(101), nullptr, settings);
+        if (!preview)
+            return 2;
+        SetDlgItemTextW(preview, 212, L"%USERPROFILE%\\Videos\\Replays");
+        SendDlgItemMessageW(preview, 213, CB_SETCURSEL, 0, 0);
+        ShowWindow(preview, SW_SHOWNOACTIVATE);
+        UpdateWindow(preview);
+        auto finish = GetTickCount64() + 3600;
+        while (IsWindow(preview) && GetTickCount64() < finish) {
+            MSG msg;
+            while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessage(&msg);
+            }
+            Sleep(20);
+        }
+        DestroyWindow(preview);
+        return 0;
+    }
+    if (wstring(args) == L"--settings-test") {
+        HWND dialog = CreateDialogW(inst, MAKEINTRESOURCEW(101), nullptr, settings);
+        if (!dialog)
+            return 2;
+        wchar_t caption[120];
+        GetWindowTextW(dialog, caption, 120);
+        bool valid = SendDlgItemMessageW(dialog, 213, CB_GETCOUNT, 0, 0) >= 2 &&
+                     wstring(caption).find(L"Настройки") != wstring::npos &&
+                     SendDlgItemMessageW(dialog, 207, CB_GETCOUNT, 0, 0) == 5 &&
+                     SendDlgItemMessageW(dialog, 201, CB_GETCOUNT, 0, 0) == 2 &&
+                     GetDlgItemInt(dialog, 204, nullptr, FALSE) > 0;
+        DestroyWindow(dialog);
+        return valid ? 0 : 3;
+    }
+    bool hot = wstring(args) == L"--hotkey-test";
+    shortTest = wstring(args) == L"--segment-test";
+    testing = shortTest || wstring(args) == L"--test";
+    thread writerThread(writer);
+    if (testing) {
+        live = true;
+        worker();
+    } else {
+        HANDLE guard = CreateMutexW(nullptr, FALSE, L"Local\\InstantReplayDXGI");
+        if (GetLastError() != ERROR_ALREADY_EXISTS) {
+            WNDCLASSW wc{};
+            wc.hInstance = inst;
+            wc.lpfnWndProc = proc;
+            wc.lpszClassName = L"InstantReplayDXGI";
+            RegisterClassW(&wc);
+            win = CreateWindowW(wc.lpszClassName, L"Instant Replay", 0, 0, 0, 0, 0, nullptr, nullptr, inst,
+                                nullptr);
+            taskbar = RegisterWindowMessageW(L"TaskbarCreated");
+            icon.cbSize = sizeof(icon);
+            icon.uID = 1;
+            icon.hWnd = win;
+            icon.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+            icon.uCallbackMessage = WM_APP + 1;
+            if (hot)
+                testing = true;
+            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            configure();
+            tip(NIM_ADD);
+            SetTimer(win, 43, 1000, nullptr);
+            if (hot || yes(L"General", L"StartBufferOnLaunch", false))
+                toggle();
+            if (hot) {
+                SetTimer(win, 42, 5000, nullptr);
+            }
+            MSG msg;
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (live)
+                toggle();
+            Shell_NotifyIconW(NIM_DELETE, &icon);
+            DestroyWindow(win);
+            CoUninitialize();
+        }
+        if (guard)
+            CloseHandle(guard);
+    }
+    {
+        lock_guard l(lockJobs);
+        stopAll = true;
+    }
+    ready.notify_one();
+    writerThread.join();
+    return err;
+}
