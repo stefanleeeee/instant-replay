@@ -76,6 +76,8 @@ struct Screen {
     Com<ID3D11VideoProcessorEnumerator> enumVP;
     Com<ID3D11VideoProcessor> processor;
     void initVP() {
+        if (processor.p)
+            return;
         check(d->QueryInterface(IID_PPV_ARGS(&videoDevice.p)));
         check(c->QueryInterface(IID_PPV_ARGS(&videoContext.p)));
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
@@ -106,7 +108,14 @@ struct Screen {
             return;
         }
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
-        out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        D3D11_TEXTURE2D_DESC td;
+        dest->GetDesc(&td);
+        if (td.ArraySize > 1) {
+            out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+            out.Texture2DArray.FirstArraySlice = slice;
+            out.Texture2DArray.ArraySize = 1;
+        } else
+            out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
         Com<ID3D11VideoProcessorOutputView> ov;
         c->CopyResource(vpSource.p, source);
         check(videoDevice->CreateVideoProcessorOutputView(dest, enumVP.p, &out, &ov.p));
@@ -629,7 +638,7 @@ void record(History &history) {
     bool mkv = !_wcsicmp(get(L"Replay", L"OutputFormat").c_str(), L"MKV");
     VideoPath path;
     path.init(sc, v, fps);
-    auto input = path.convert ? path.source : v.f;
+    auto input = path.input(v);
     stage = "AAC-init";
     for (int n = 0; n < tracks; ++n) {
         auto &a = audio[n];
@@ -1055,13 +1064,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
             check(sc.d->CreateTexture2D(&td, nullptr, &src.p));
             int count = 0;
             for (int i = 0; i < 40; i++) {
-                auto f = video.f;
+                auto f = path.input(video);
                 av_frame_unref(f);
                 check(av_hwframe_get_buffer(sc.gpu, f, 0));
                 sc.c->UpdateSubresource(src.p, 0, nullptr, pixels.get(), sc.w * 4, 0);
                 sc.transfer(f, src.p);
-                f->pts = i;
-                check(avcodec_send_frame(video.c, f));
+                path.prepare(video.f);
+                video.f->pts = i;
+                check(avcodec_send_frame(video.c, video.f));
                 AVPacket pkt{};
                 while (avcodec_receive_packet(video.c, &pkt) >= 0) {
                     count++;
