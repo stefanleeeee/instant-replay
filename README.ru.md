@@ -30,6 +30,8 @@
 
 ## Сборка
 
+Устройство кода описано в [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), планы — в [docs/TODO.md](docs/TODO.md) (на английском).
+
 Нужны Windows x64, PowerShell 7, CMake от 3.22, curl и tar. Закройте программу перед обновлением.
 
 ```powershell

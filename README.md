@@ -30,6 +30,8 @@ Select **Настройки → Язык → English → Сохранить** to
 
 ## Build locally
 
+The code map is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), planned work in [docs/TODO.md](docs/TODO.md).
+
 Windows x64 with PowerShell 7, CMake 3.22+, curl and tar. Run from the repository root.
 
 ```powershell
