@@ -37,7 +37,8 @@ The program is a **single translation unit**. `src/main.cpp` includes the `.inc`
 | Thread | Started by | Job |
 |---|---|---|
 | UI (main) | `wWinMain` | Tray icon, hotkeys, settings and diagnostics dialogs. COM STA. Timer 43 refreshes stats every second. |
-| Capture | `toggle()` → `worker()` | `record()`: frame pacing, capture, conversion, encoding, audio mixing, `History`. Restarts `record()` after errors. MMCSS task "Capture", COM MTA. |
+| Capture | `toggle()` → `worker()` | `record()`: frame pacing, capture, conversion, audio mixing and AAC, `History`. Restarts `record()` after errors. MMCSS task "Capture", COM MTA. |
+| Video encoder | `VideoEncoder` in `record()` | `avcodec_send_frame` and `receive_packet` for video, from a queue of 2 frames. Errors are rethrown on the capture thread. MMCSS task "Capture". |
 | Audio | `AudioCapture::start` in `record()` | Owns every WASAPI client, polls every 5 ms, refreshes process trees every 2 s, fills one `Ring` per source. MMCSS task "Audio". Not started in test modes. |
 | Writer | `wWinMain` | Takes snapshots from `jobs` and muxes them into files (`Job::write`). At most 3 saves are queued. |
 | Profiler sampler | `startProfiler()` | Only with `Profile=true`. Once a second: PDH, NVML, CSV row. |
@@ -62,9 +63,10 @@ Every iteration:
 3. **Route** (chosen once in `VideoPath::init`):
    - **D3D11.** The display adapter matches the encoder (NVIDIA + NVENC, AMD + AMF, Intel + QSV). The frame is copied, or converted to NV12 by `ID3D11VideoProcessor` (AMF, QSV), into the encoder's pool without leaving the GPU. For QSV, the D3D11 pool is mapped into a derived QSV pool (`av_hwframe_map`).
    - **System memory.** Any other case, or `[Capture] ForceSystemMemory=true`. The frame is copied into one of three staging textures and mapped one call later, so `Map` does not wait for the GPU. NVENC and AMF receive BGRA; QSV receives NV12 from `swscale`.
-4. **Encode.** `avcodec_send_frame` and `receive_packet`. NVENC and QSV queue `Pipeline` (3) frames; AMF queues up to 16 by default. Packets go into `History`. A clip starts on the first video keyframe; the GOP is one second.
-5. **Audio.** For every 1024 samples due at this tick, read a block from each `Ring`, mix the tracks (1, 2, 3, 4 or 5 tracks; see `record`) and encode AAC.
-6. **Buffer.** `History::trim` drops whole GOPs older than the duration or above the memory cap. `History::save` copies the packet lists (reference-counted) and queues a job for the writer.
+4. **Hand-off.** `VideoPath::produce` makes a frame that owns its data: a reference to the pool texture (D3D11), a QSV mapping, or a copy from the mapped staging texture into a pooled buffer (`FramePool`, after `swscale` for QSV). `VideoEncoder::push` queues it; the capture thread blocks only when 2 frames are already waiting. The encoder thread encodes. NVENC and QSV hold `Pipeline` (3) frames; AMF holds up to 16 by default. The D3D11 device is multithread-protected because both threads use the immediate context.
+5. **Audio.** For every 1024 samples due at this tick, read a block from each `Ring`, mix the tracks (1, 2, 3, 4 or 5 tracks; see `record`) and encode AAC. Audio packets wait in `audioPending`.
+6. **Collect.** Finished video packets are moved into `History`. A clip starts on the first video keyframe; the GOP is one second. Audio packets follow once the video has reached their time, so `History` stays in time order and `trim` does not discard audio that belongs after a keyframe.
+7. **Buffer.** `History::trim` drops whole GOPs older than the duration or above the memory cap. `History::save` copies the packet lists (reference-counted) and queues a job for the writer.
 
 `History` holds a list of clips (`Job`). A new clip starts after every restart, for example on a resolution change. The writer joins clips into one file. For H.264 in MP4 with several clips, it uses `avc3` and in-band parameter sets.
 
@@ -76,7 +78,7 @@ Every iteration:
 
 ## Profiler
 
-- **Always on, cheap.** `Span` timers around each stage of the loop; bytes moved GPU→RAM, RAM→GPU and inside VRAM, and encoded bytes; capture thread CPU time. Published once a second as `prof.last`.
+- **Always on, cheap.** `Span` timers around each stage of the loop (`handoff` is time waiting for room in the encoder queue); encoder thread time per frame; bytes moved GPU→RAM, RAM→GPU and inside VRAM, and encoded bytes; capture thread CPU time. Published once a second as `prof.last`.
 - **`[Diagnostics] Profile=true`** (needs a restart). Adds PDH `GPU Engine` load per engine type (this process and all processes), NVML PCIe throughput on NVIDIA, and one CSV row per second in `InstantReplay-profile.csv`.
 - Byte counts are what the program asks for, not bus measurements. NVML gives real PCIe numbers for the whole device. Each NVML value is a 20 ms sample, so it is noisy.
 

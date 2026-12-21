@@ -7,6 +7,7 @@ Planned and pending work. The code map is in [ARCHITECTURE.md](ARCHITECTURE.md).
 Items that have been built but not run on the hardware they target.
 
 - [ ] Quick Sync D3D11 route on an Intel display adapter: diagnostics should show `DXGI → D3D11 → QSV`. If capture keeps failing in `av_hwframe_get_buffer`, the fixed pool (`PoolSize` in `video.inc`) is too small.
+- [ ] Encoder thread: `handoff_ms` should stay near zero and `encode` time move to `encoder_busy_ms`. Check A/V sync in saved clips on every encoder.
 - [ ] Encoder pipelining (`Pipeline = 3`): compare `encode_ms` and `encode_max_ms` in the profile CSV with the previous run (125–470 ms/s on the NVENC D3D11 route).
 - [ ] AMF on the D3D11 and system-memory routes after the latest changes.
 - [ ] Hybrid laptop (AMD iGPU + NVIDIA dGPU): AMF on the iGPU against NVENC through system memory, with the profiler on.
@@ -15,7 +16,8 @@ Items that have been built but not run on the hardware they target.
 
 ## Performance
 
-- [ ] **Encoder on its own thread.** Capture and encoding would overlap, and the synchronous BGRA upload on the system-memory route would leave the capture thread.
+- [x] **Encoder on its own thread.** Capture and encoding overlap; the BGRA upload on the system-memory route runs on the encoder thread.
+- [ ] **Skip the staging copy on the system-memory route.** `produce` copies the mapped staging texture into a pooled buffer (estimated at about 1 ms at 2560×1080; see `convert_ms`) so the mapping can be released. Handing the mapping itself to the encoder thread would need more staging textures and Unmap from that thread.
 - [ ] **Cache video processor output views** per pool texture and slice. `Screen::transfer` creates one per frame on the AMF and QSV routes.
 - [ ] **High-resolution waitable timer** (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) instead of `sleep_for` with `timeBeginPeriod(1)`.
 - [ ] **Faster upload on the system-memory route:** upload into a D3D11 texture on the encoder's adapter, or share a cross-adapter texture, instead of FFmpeg copying BGRA in `send_frame`.

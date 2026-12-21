@@ -1,7 +1,8 @@
 // Capture loop profiler. The capture thread adds wall time per stage and the bytes it moves,
 // and publishes a one-second window that diagnostics and the CSV sampler read.
-enum Stage { Idle, Acquire, Copy, MapWait, Convert, Encode, AudioMix, Buffer, StageCount };
-const char *stageNames[StageCount] = {"idle", "acquire", "copy", "map", "convert", "encode", "audio", "buffer"};
+// handoff: waiting for room in the encoder thread's queue.
+enum Stage { Idle, Acquire, Copy, MapWait, Convert, Handoff, AudioMix, Buffer, StageCount };
+const char *stageNames[StageCount] = {"idle", "acquire", "copy", "map", "convert", "handoff", "audio", "buffer"};
 struct LoopStats {
     int64_t wall = 0;   // microseconds covered by the window
     int64_t thread = 0; // CPU time of the capture thread in the window, microseconds
@@ -11,6 +12,8 @@ struct LoopStats {
     // Bytes: GPU to system memory (staging copies), system memory to GPU (encoder uploads),
     // copies inside video memory, and compressed output.
     uint64_t toHost = 0, toDevice = 0, onDevice = 0, encoded = 0;
+    // Encoder thread: time inside send_frame and receive_packet, total and longest frame.
+    int64_t encoderBusy = 0, encoderPeak = 0;
 };
 struct Profiler {
     LoopStats live; // capture thread only
@@ -18,6 +21,13 @@ struct Profiler {
     mutex lock;
     LoopStats last;
     int64_t stamp = 0; // us() when `last` was published, 0 when none
+    atomic<int64_t> encoderBusy{0}, encoderPeak{0}; // written by the encoder thread
+    void encoder(int64_t t) {
+        encoderBusy += t;
+        auto peak = encoderPeak.load();
+        while (t > peak && !encoderPeak.compare_exchange_weak(peak, t)) {
+        }
+    }
     void add(Stage s, int64_t t) {
         live.total[s] += t;
         live.peak[s] = max(live.peak[s], t);
@@ -40,6 +50,8 @@ struct Profiler {
         auto used = threadTime();
         live.wall = now - since;
         live.thread = used - cpu;
+        live.encoderBusy = encoderBusy.exchange(0);
+        live.encoderPeak = encoderPeak.exchange(0);
         {
             lock_guard l(lock);
             last = live;
@@ -52,6 +64,7 @@ struct Profiler {
     void reset() {
         live = {};
         since = 0;
+        encoderBusy = encoderPeak = 0;
         lock_guard l(lock);
         last = {};
         stamp = 0;

@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d10.h>
 #include <dxgi1_2.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -19,6 +20,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext_d3d11va.h>
 #include <libswscale/swscale.h>
+#include <libavutil/imgutils.h>
 #include <libavformat/avformat.h>
 #include <libavutil/opt.h>
 }
@@ -164,6 +166,10 @@ struct Screen {
                                         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
                                         &d.p, nullptr, &c.p));
                 check(out->DuplicateOutput(d.p, &dup.p));
+                // The capture and encoder threads both use the immediate context.
+                Com<ID3D10Multithread> guard;
+                if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&guard.p))))
+                    guard->SetMultithreadProtected(TRUE);
                 // Lets duplication and conversion work compete with a game's rendering. Best effort:
                 // drivers may ignore or refuse it, and capture works the same without it.
                 Com<IDXGIDevice> dxgi;
@@ -708,7 +714,7 @@ void record(History &history) {
     bool mkv = !_wcsicmp(get(L"Replay", L"OutputFormat").c_str(), L"MKV");
     VideoPath path;
     path.init(sc, v, fps);
-    auto input = path.input(v);
+    auto input = path.source;
     stage = "AAC-init";
     for (int n = 0; n < tracks; ++n) {
         auto &a = audio[n];
@@ -748,24 +754,57 @@ void record(History &history) {
     auto dir = testing ? fs::path(L"test") : outputFolder();
     int64_t start = us(), tick = 0, sample = 0;
     bool started = false;
-    auto encode = [&](Codec &enc, int i) {
+    // Video packets arrive from the encoder thread a few frames late. Audio packets wait in
+    // audioPending until the video has caught up, so History stays in time order: trim cuts at
+    // video keyframes and must not discard audio that belongs after them.
+    deque<Packet> audioPending, fromEncoder;
+    int64_t clipStart = 0, videoNext = 0; // video pts of the clip's first frame and after the newest
+    auto store = [&](const Packet &p) {
+        history.bytes += p->size;
+        prof.live.encoded += p->size;
+        history.clips.back().packets.push_back(p);
+    };
+    auto encodeAudio = [&](Codec &enc, int i) {
         check(avcodec_send_frame(enc.c, enc.f));
         for (;;) {
             Packet p(av_packet_alloc(), [](auto *p) { av_packet_free(&p); });
+            if (!p)
+                throw long(AVERROR(ENOMEM));
             int r = avcodec_receive_packet(enc.c, p.get());
             if (r == AVERROR(EAGAIN))
                 break;
             check(r);
             p->stream_index = i;
+            audioPending.push_back(std::move(p));
+        }
+    };
+    VideoEncoder encoder(v.c);
+    auto collect = [&] {
+        encoder.drain(fromEncoder);
+        for (auto &p : fromEncoder) {
+            p->stream_index = 0;
             if (!started) {
-                if (i || !(p->flags & AV_PKT_FLAG_KEY))
+                if (!(p->flags & AV_PKT_FLAG_KEY))
                     continue;
                 history.clips.push_back({videoParams, audioParams, {}, dir, fps, tracks, mkv, start});
                 started = true;
+                clipStart = p->pts;
             }
-            history.bytes += p->size;
-            prof.live.encoded += p->size;
-            history.clips.back().packets.push_back(p);
+            store(p);
+            videoNext = p->pts + 1; // No B-frames: video packets come in pts order.
+        }
+        fromEncoder.clear();
+        while (!audioPending.empty()) {
+            auto &a = audioPending.front();
+            if (!started) {
+                // Keep about two seconds until the first keyframe arrives.
+                if (audioPending.size() <= size_t(tracks) * 94)
+                    break;
+            } else if (a->pts * fps >= videoNext * 48000)
+                break;
+            else if (a->pts * fps >= clipStart * 48000)
+                store(a);
+            audioPending.pop_front();
         }
     };
     while (live) {
@@ -798,14 +837,16 @@ void record(History &history) {
         if (shortTest && tick < fps + 3)
             memset(input->data[0], tick < fps ? 0 : 255, input->linesize[0] * sc.h);
         stage = "video-frame";
+        AVFrame *frame;
         {
             Span span(Convert);
-            path.prepare(v.f);
+            frame = path.produce();
         }
-        v.f->pts = tick;
+        frame->pts = tick;
         {
-            Span span(Encode);
-            encode(v, 0);
+            Span span(Handoff);
+            stage = "video-encode";
+            encoder.push(frame);
         }
         // Frames in system memory are uploaded to the encoder: BGRA, or NV12 after swscale.
         if (!sc.gpu && !testing)
@@ -875,11 +916,13 @@ void record(History &history) {
                     }
                 }
             for (int n = 0; n < tracks; n++)
-                encode(audio[n], n + 1);
+                encodeAudio(audio[n], n + 1);
             sample += 1024;
         }
         auto bufferStart = us();
         prof.add(AudioMix, bufferStart - mixStart);
+        stage = "video-encode";
+        collect();
         history.trim(now - (sec + 1) * 1000000LL, limit);
         if (history.clips.empty())
             started = false;
@@ -1167,14 +1210,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
             check(sc.d->CreateTexture2D(&td, nullptr, &src.p));
             int count = 0;
             for (int i = 0; i < 40; i++) {
-                auto f = path.input(video);
+                auto f = path.source;
                 av_frame_unref(f);
                 check(av_hwframe_get_buffer(sc.gpu, f, 0));
                 sc.c->UpdateSubresource(src.p, 0, nullptr, pixels.get(), sc.w * 4, 0);
                 sc.transfer(f, src.p);
-                path.prepare(video.f);
-                video.f->pts = i;
-                check(avcodec_send_frame(video.c, video.f));
+                AVFrame *frame = path.produce();
+                frame->pts = i;
+                int sent = avcodec_send_frame(video.c, frame);
+                av_frame_free(&frame);
+                check(sent);
                 AVPacket pkt{};
                 while (avcodec_receive_packet(video.c, &pkt) >= 0) {
                     count++;

@@ -143,7 +143,7 @@ void writeProfileRow(const LoopStats &loop, const SystemSample &s) {
     header += ",other_ms,gpu_to_ram_MBps,ram_to_gpu_MBps,vram_copy_MBps,encoded_Mbps,process_cpu_pct";
     for (string kind : {"own", "all"})
         header += ",gpu_3d_" + kind + ",gpu_copy_" + kind + ",gpu_encode_" + kind + ",gpu_vp_" + kind;
-    header += ",pcie_tx_MBps,pcie_rx_MBps,late_frames\n";
+    header += ",pcie_tx_MBps,pcie_rx_MBps,late_frames,encoder_busy_ms,encoder_max_ms\n";
     error_code ec;
     auto size = fs::file_size(path, ec);
     bool fresh = ec || !size || size > (32u << 20);
@@ -178,7 +178,8 @@ void writeProfileRow(const LoopStats &loop, const SystemSample &s) {
         for (int k = 0; k < EngineCount; k++)
             s.gpu.valid ? fprintf(f, ",%.1f", values[k]) : fprintf(f, ",");
     s.pcieTx < 0 ? fprintf(f, ",,") : fprintf(f, ",%.1f,%.1f", s.pcieTx / 1024.0, s.pcieRx / 1024.0);
-    fprintf(f, ",%llu\n", (unsigned long long)loop.late);
+    fprintf(f, ",%llu,%.2f,%.2f\n", (unsigned long long)loop.late, loop.encoderBusy / 1000.0,
+            loop.encoderPeak / 1000.0);
     fclose(f);
 }
 void sampler() {
@@ -238,10 +239,13 @@ wstring profileSummary() {
         auto ms = [&](Stage s) { return loop.total[s] / 1000.0 / seconds; };
         auto rate = [&](uint64_t bytes) { return bytes / seconds / 1048576; };
         swprintf_s(line,
-                   L"\n%ls: %ls %.0f  acquire %.1f  copy %.1f  map %.1f  convert %.1f  encode %.1f  audio %.1f"
+                   L"\n%ls: %ls %.0f  acquire %.1f  copy %.1f  map %.1f  convert %.1f  handoff %.1f  audio %.1f"
+                   L"\n%ls: %.1f ms/s, max %.1f ms"
                    L"\n%ls: GPU→RAM %.0f  RAM→GPU %.0f  VRAM %.0f MB/s   %ls %llu/%llu   %ls %llu",
                    tr(L"Цикл, мс/с", L"Loop, ms/s"), tr(L"ожидание", L"idle"), ms(Idle), ms(Acquire), ms(Copy),
-                   ms(MapWait), ms(Convert), ms(Encode), ms(AudioMix), tr(L"Шина (расчёт)", L"Bus (estimate)"),
+                   ms(MapWait), ms(Convert), ms(Handoff), ms(AudioMix), tr(L"Поток кодирования", L"Encoder thread"),
+                   loop.encoderBusy / 1000.0 / seconds, loop.encoderPeak / 1000.0,
+                   tr(L"Шина (расчёт)", L"Bus (estimate)"),
                    rate(loop.toHost), rate(loop.toDevice), rate(loop.onDevice), tr(L"новых кадров", L"new frames"),
                    (unsigned long long)loop.fresh, (unsigned long long)loop.ticks, tr(L"догнано", L"late"),
                    (unsigned long long)loop.late);

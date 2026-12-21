@@ -17,9 +17,44 @@ struct BufferRef {
 // in a replay buffer. AMF already queues up to 16 by default.
 constexpr int Pipeline = 3;
 constexpr int PoolSize = Pipeline + 9;
+// Reuses large frame buffers for frames handed to the encoder thread.
+struct FramePool {
+    AVBufferPool *pool = nullptr;
+    int format = -1, width = 0, height = 0;
+    ~FramePool() { av_buffer_pool_uninit(&pool); } // Outstanding buffers keep it alive.
+    AVFrame *get(AVPixelFormat fmt, int w, int h) {
+        if (!pool || fmt != format || w != width || h != height) {
+            av_buffer_pool_uninit(&pool);
+            int size = av_image_get_buffer_size(fmt, w, h, 64);
+            check(size);
+            pool = av_buffer_pool_init(size, nullptr);
+            if (!pool)
+                throw long(AVERROR(ENOMEM));
+            format = fmt;
+            width = w;
+            height = h;
+        }
+        AVFrame *f = av_frame_alloc();
+        if (!f)
+            throw long(AVERROR(ENOMEM));
+        f->format = fmt;
+        f->width = w;
+        f->height = h;
+        f->buf[0] = av_buffer_pool_get(pool);
+        long r = f->buf[0] ? av_image_fill_arrays(f->data, f->linesize, f->buf[0]->data, fmt, w, h, 64)
+                           : AVERROR(ENOMEM);
+        if (r < 0) {
+            av_frame_free(&f);
+            throw r;
+        }
+        return f;
+    }
+};
 struct VideoPath {
     SwsContext *convert = nullptr;
-    AVFrame *source = av_frame_alloc();
+    AVFrame *source = av_frame_alloc(); // Filled by Screen::read.
+    bool hardware = false;              // source is a D3D11 frame from the encoder's pool
+    FramePool pool;
     // Quick Sync on the capture adapter: the video processor writes NV12 into d3dFrames,
     // which are mapped without a copy into qsvFrames, a QSV pool derived from them.
     AVBufferRef *d3dFrames = nullptr, *qsvFrames = nullptr;
@@ -32,8 +67,6 @@ struct VideoPath {
         av_buffer_unref(&qsvFrames);
         av_buffer_unref(&d3dFrames);
     }
-    // Frame that Screen::read fills: the source, when it still has to be converted or mapped.
-    AVFrame *input(Codec &v) { return convert || d3dFrames ? source : v.f; }
     void init(Screen &sc, Codec &v, int fps) {
         int requested = choice(engines, get(L"Video", L"Encoder"));
         int kind = choice(formats, get(L"Video", L"Codec"));
@@ -164,9 +197,9 @@ struct VideoPath {
                                                  SWS_POINT, nullptr, nullptr, nullptr);
                         if (!convert)
                             throw -3L;
-                        check(av_frame_get_buffer(v.f, 32));
                     }
                     sc.gpu = !direct ? nullptr : d3dFrames ? d3dFrames : c->hw_frames_ctx;
+                    hardware = direct;
                     gpuRoute = direct;
                     backend = engine;
                     codecId = kind;
@@ -180,20 +213,132 @@ struct VideoPath {
         }
         throw last;
     }
-    void prepare(AVFrame *dst) {
-        if (d3dFrames) {
-            av_frame_unref(dst);
-            dst->format = AV_PIX_FMT_QSV;
-            dst->hw_frames_ctx = av_buffer_ref(qsvFrames);
-            if (!dst->hw_frames_ctx)
-                throw -2L;
-            check(av_hwframe_map(dst, source, 0));
-            return;
+    // A new frame for the encoder holding its own references, so the capture thread can
+    // overwrite or unmap the source at once. The caller owns the result.
+    AVFrame *produce() {
+        if (hardware && !d3dFrames) {
+            AVFrame *f = av_frame_clone(source); // A reference to the pool texture.
+            if (!f)
+                throw long(AVERROR(ENOMEM));
+            return f;
         }
-        if (!convert)
-            return;
-        check(av_frame_make_writable(dst));
-        check(
-            sws_scale(convert, source->data, source->linesize, 0, source->height, dst->data, dst->linesize));
+        if (d3dFrames) {
+            AVFrame *f = av_frame_alloc();
+            if (!f)
+                throw long(AVERROR(ENOMEM));
+            f->format = AV_PIX_FMT_QSV;
+            f->hw_frames_ctx = av_buffer_ref(qsvFrames);
+            long r = f->hw_frames_ctx ? av_hwframe_map(f, source, 0) : AVERROR(ENOMEM);
+            if (r < 0) {
+                av_frame_free(&f);
+                throw r;
+            }
+            return f;
+        }
+        // System memory: the source points into a mapped staging texture (or the synthetic
+        // test image), which is reused on the next call.
+        AVFrame *f = pool.get(convert ? AV_PIX_FMT_NV12 : AV_PIX_FMT_BGRA, source->width, source->height);
+        if (convert) {
+            if (sws_scale(convert, source->data, source->linesize, 0, source->height, f->data, f->linesize) <= 0) {
+                av_frame_free(&f);
+                throw -3L;
+            }
+        } else
+            av_image_copy(f->data, f->linesize, (const uint8_t **)source->data, source->linesize, AV_PIX_FMT_BGRA,
+                          source->width, source->height);
+        return f;
+    }
+};
+// Runs avcodec_send_frame and avcodec_receive_packet for video on its own thread, so neither
+// waiting for the hardware nor the encoder's upload of system-memory frames holds up capture.
+struct VideoEncoder {
+    static constexpr size_t Depth = 2; // frames waiting for the encoder
+    AVCodecContext *c;
+    mutex lock;
+    condition_variable wake, space;
+    deque<AVFrame *> frames;
+    deque<Packet> packets;
+    bool stop = false;
+    long error = 0;
+    thread worker; // Last member: starts after the others exist.
+    explicit VideoEncoder(AVCodecContext *context) : c(context) { worker = thread([this] { run(); }); }
+    ~VideoEncoder() {
+        {
+            lock_guard l(lock);
+            stop = true;
+        }
+        wake.notify_all();
+        worker.join();
+        for (auto f : frames)
+            av_frame_free(&f);
+    }
+    // Takes ownership of f. Blocks while the queue is full; throws the encoder's error.
+    void push(AVFrame *f) {
+        unique_lock l(lock);
+        space.wait(l, [&] { return error || frames.size() < Depth; });
+        if (error) {
+            av_frame_free(&f);
+            throw error;
+        }
+        frames.push_back(f);
+        l.unlock();
+        wake.notify_one();
+    }
+    // Moves finished packets to out; throws the encoder's error.
+    void drain(deque<Packet> &out) {
+        lock_guard l(lock);
+        if (error)
+            throw error;
+        for (auto &p : packets)
+            out.push_back(std::move(p));
+        packets.clear();
+    }
+    void run() {
+        DWORD task = 0;
+        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Capture", &task);
+        for (;;) {
+            AVFrame *f;
+            {
+                unique_lock l(lock);
+                wake.wait(l, [&] { return stop || !frames.empty(); });
+                if (stop)
+                    break;
+                f = frames.front();
+                frames.pop_front();
+            }
+            space.notify_one();
+            auto begin = us();
+            long failed = 0;
+            vector<Packet> done;
+            try {
+                check(avcodec_send_frame(c, f));
+                for (;;) {
+                    Packet p(av_packet_alloc(), [](auto *p) { av_packet_free(&p); });
+                    if (!p)
+                        throw long(AVERROR(ENOMEM));
+                    int r = avcodec_receive_packet(c, p.get());
+                    if (r == AVERROR(EAGAIN))
+                        break;
+                    check(r);
+                    done.push_back(std::move(p));
+                }
+            } catch (long r) {
+                failed = r;
+            }
+            av_frame_free(&f);
+            prof.encoder(us() - begin);
+            {
+                lock_guard l(lock);
+                for (auto &p : done)
+                    packets.push_back(std::move(p));
+                error = failed;
+            }
+            if (failed) {
+                space.notify_all();
+                break;
+            }
+        }
+        if (mmcss)
+            AvRevertMmThreadCharacteristics(mmcss);
     }
 };
