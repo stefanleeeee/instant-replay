@@ -12,6 +12,11 @@ struct BufferRef {
     AVBufferRef *p = nullptr;
     ~BufferRef() { av_buffer_unref(&p); }
 };
+// Frames the encoder may hold before returning a packet. With 0 the capture thread waited for
+// every frame to finish encoding (2-8 ms on NVENC); a few frames of output delay cost nothing
+// in a replay buffer. AMF already queues up to 16 by default.
+constexpr int Pipeline = 3;
+constexpr int PoolSize = Pipeline + 9;
 struct VideoPath {
     SwsContext *convert = nullptr;
     AVFrame *source = av_frame_alloc();
@@ -95,14 +100,14 @@ struct VideoPath {
                             ((AVD3D11VAFramesContext *)framesCtx->hwctx)->BindFlags =
                                 D3D11_BIND_RENDER_TARGET;
                         }
-                        // A QSV pool derived from D3D11 frames needs a fixed pool: one frame being
-                        // captured, plus frames held by the encoder (async_depth 1) and its mappings.
+                        // A QSV pool derived from D3D11 frames needs a fixed pool: the frame being
+                        // captured, frames queued in the encoder (Pipeline) and their mappings.
                         if (engine == 3)
-                            framesCtx->initial_pool_size = 8;
+                            framesCtx->initial_pool_size = PoolSize;
                         check(av_hwframe_ctx_init(frames.p));
                         if (engine == 3) {
                             // Derivation reads every pool texture, so allocate the whole pool first.
-                            AVFrame *held[8]{};
+                            AVFrame *held[PoolSize]{};
                             long failed = 0;
                             for (auto &f : held) {
                                 if (failed)
@@ -131,7 +136,7 @@ struct VideoPath {
                         check(av_opt_set(c->priv_data, "preset", ("p" + to_string(speed)).c_str(), 0));
                         check(av_opt_set(c->priv_data, "rc", "cbr", 0));
                         check(av_opt_set(c->priv_data, "tune", "ll", 0));
-                        check(av_opt_set(c->priv_data, "delay", "0", 0));
+                        check(av_opt_set_int(c->priv_data, "delay", Pipeline, 0));
                     } else if (engine == 2) {
                         av_opt_set(c->priv_data, "quality",
                                    speed == 1   ? "speed"
@@ -148,7 +153,7 @@ struct VideoPath {
                                    : speed <= 3 ? "faster"
                                                 : "medium",
                                    0);
-                        av_opt_set_int(c->priv_data, "async_depth", 1, 0);
+                        av_opt_set_int(c->priv_data, "async_depth", Pipeline, 0);
                     }
                     check(avcodec_open2(c, nullptr, nullptr));
                     v.f->width = sc.w;

@@ -210,6 +210,10 @@ struct Screen {
         v->data[0] = (uint8_t *)m.pData;
         v->linesize[0] = m.RowPitch;
     }
+    void release() {
+        Span span(Acquire);
+        check(dup->ReleaseFrame());
+    }
     void presentPending(AVFrame *v) {
         if (pending < 0)
             return;
@@ -235,7 +239,7 @@ struct Screen {
         DXGI_OUTDUPL_FRAME_INFO info{};
         HRESULT hr;
         {
-            Span span(Acquire);
+            Span span(Acquire); // ReleaseFrame and the texture query are added to it below.
             hr = dup->AcquireNextFrame(0, &info, &r.p);
         }
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
@@ -245,7 +249,10 @@ struct Screen {
         check(hr);
         if (!mapped || info.LastPresentTime.QuadPart) {
             Com<ID3D11Texture2D> src;
-            check(r->QueryInterface(IID_PPV_ARGS(&src.p)));
+            {
+                Span span(Acquire);
+                check(r->QueryInterface(IID_PPV_ARGS(&src.p)));
+            }
             prof.live.fresh++;
             size_t frameBytes = size_t(w) * h * 4;
             if (gpu) {
@@ -257,7 +264,7 @@ struct Screen {
                 }
                 // The video processor path first copies into its own source texture.
                 prof.live.onDevice += processor.p ? 2 * frameBytes : frameBytes;
-                check(dup->ReleaseFrame());
+                release();
                 mapped = true;
                 return true;
             }
@@ -270,7 +277,7 @@ struct Screen {
                 c->CopyResource(staging[next].p, src.p);
             }
             prof.live.toHost += frameBytes;
-            check(dup->ReleaseFrame());
+            release();
             if (!mapped) {
                 present(v, next); // First frame: nothing older to show, so wait for this copy.
                 return true;
@@ -278,7 +285,7 @@ struct Screen {
             presentPending(v);
             pending = next;
         } else {
-            check(dup->ReleaseFrame());
+            release();
             presentPending(v);
         }
         return true;
