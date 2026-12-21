@@ -137,21 +137,29 @@ atomic_bool profiling, samplerStop;
 thread samplerThread;
 void writeProfileRow(const LoopStats &loop, const SystemSample &s) {
     auto path = fs::path(ini).parent_path() / L"InstantReplay-profile.csv";
+    string header = "time,width,height,route,encoder,frames,new_frames,dropped,thread_cpu_ms";
+    for (string name : stageNames)
+        header += "," + name + "_ms," + name + "_max_ms";
+    header += ",other_ms,gpu_to_ram_MBps,ram_to_gpu_MBps,vram_copy_MBps,encoded_Mbps,process_cpu_pct";
+    for (string kind : {"own", "all"})
+        header += ",gpu_3d_" + kind + ",gpu_copy_" + kind + ",gpu_encode_" + kind + ",gpu_vp_" + kind;
+    header += ",pcie_tx_MBps,pcie_rx_MBps,late_frames\n";
     error_code ec;
     auto size = fs::file_size(path, ec);
     bool fresh = ec || !size || size > (32u << 20);
+    if (!fresh) {
+        // Start over when the columns changed since the file was written.
+        char first[1024]{};
+        FILE *old = _wfopen(path.c_str(), L"r");
+        fresh = !old || !fgets(first, sizeof(first), old) || header != first;
+        if (old)
+            fclose(old);
+    }
     FILE *f = _wfopen(path.c_str(), fresh ? L"w" : L"a");
     if (!f)
         return;
-    if (fresh) {
-        fprintf(f, "time,width,height,route,encoder,frames,new_frames,dropped,thread_cpu_ms");
-        for (auto name : stageNames)
-            fprintf(f, ",%s_ms,%s_max_ms", name, name);
-        fprintf(f, ",other_ms,gpu_to_ram_MBps,ram_to_gpu_MBps,vram_copy_MBps,encoded_Mbps,process_cpu_pct");
-        for (auto kind : {"own", "all"})
-            fprintf(f, ",gpu_3d_%s,gpu_copy_%s,gpu_encode_%s,gpu_vp_%s", kind, kind, kind, kind);
-        fprintf(f, ",pcie_tx_MBps,pcie_rx_MBps\n");
-    }
+    if (fresh)
+        fputs(header.c_str(), f);
     SYSTEMTIME t;
     GetLocalTime(&t);
     double seconds = max<int64_t>(loop.wall, 1) / 1e6;
@@ -169,7 +177,8 @@ void writeProfileRow(const LoopStats &loop, const SystemSample &s) {
     for (auto values : {s.gpu.own, s.gpu.all})
         for (int k = 0; k < EngineCount; k++)
             s.gpu.valid ? fprintf(f, ",%.1f", values[k]) : fprintf(f, ",");
-    s.pcieTx < 0 ? fprintf(f, ",,\n") : fprintf(f, ",%.1f,%.1f\n", s.pcieTx / 1024.0, s.pcieRx / 1024.0);
+    s.pcieTx < 0 ? fprintf(f, ",,") : fprintf(f, ",%.1f,%.1f", s.pcieTx / 1024.0, s.pcieRx / 1024.0);
+    fprintf(f, ",%llu\n", (unsigned long long)loop.late);
     fclose(f);
 }
 void sampler() {
@@ -230,11 +239,12 @@ wstring profileSummary() {
         auto rate = [&](uint64_t bytes) { return bytes / seconds / 1048576; };
         swprintf_s(line,
                    L"\n%ls: %ls %.0f  acquire %.1f  copy %.1f  map %.1f  convert %.1f  encode %.1f  audio %.1f"
-                   L"\n%ls: GPU→RAM %.0f  RAM→GPU %.0f  VRAM %.0f MB/s   %ls %llu/%llu",
+                   L"\n%ls: GPU→RAM %.0f  RAM→GPU %.0f  VRAM %.0f MB/s   %ls %llu/%llu   %ls %llu",
                    tr(L"Цикл, мс/с", L"Loop, ms/s"), tr(L"ожидание", L"idle"), ms(Idle), ms(Acquire), ms(Copy),
                    ms(MapWait), ms(Convert), ms(Encode), ms(AudioMix), tr(L"Шина (расчёт)", L"Bus (estimate)"),
                    rate(loop.toHost), rate(loop.toDevice), rate(loop.onDevice), tr(L"новых кадров", L"new frames"),
-                   (unsigned long long)loop.fresh, (unsigned long long)loop.ticks);
+                   (unsigned long long)loop.fresh, (unsigned long long)loop.ticks, tr(L"догнано", L"late"),
+                   (unsigned long long)loop.late);
         text += line;
     }
     if (profiling) {

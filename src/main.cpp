@@ -777,12 +777,16 @@ void record(History &history) {
             this_thread::sleep_for(chrono::microseconds(wait));
             continue;
         }
+        // Late ticks are encoded back to back instead of skipped, so timestamps stay contiguous:
+        // editors such as Kdenlive treat a single missing frame as a variable frame rate.
+        // Only a stall longer than a quarter of a second leaves a gap.
         auto actual = (now - start) * fps / 1000000;
-        if (actual > tick) {
+        if (actual - tick > max(1, fps / 4)) {
             drops += actual - tick;
             prof.live.dropped += actual - tick;
             tick = actual;
-        }
+        } else if (actual > tick)
+            prof.live.late++;
         stage = "DXGI-frame";
         if (!sc.read(input, int(tick))) {
             Span span(Idle);

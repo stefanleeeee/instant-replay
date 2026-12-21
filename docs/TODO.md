@@ -10,6 +10,7 @@ Items that have been built but not run on the hardware they target.
 - [ ] Encoder pipelining (`Pipeline = 3`): compare `encode_ms` and `encode_max_ms` in the profile CSV with the previous run (125–470 ms/s on the NVENC D3D11 route).
 - [ ] AMF on the D3D11 and system-memory routes after the latest changes.
 - [ ] Hybrid laptop (AMD iGPU + NVIDIA dGPU): AMF on the iGPU against NVENC through system memory, with the profiler on.
+- [ ] Catch-up pacing: new clips should show `avg_frame_rate` equal to `r_frame_rate` in `ffprobe` and import into Kdenlive without the variable frame rate prompt. Check `late_frames` in the profile CSV.
 - [ ] 4K at 60 FPS on the system-memory route: the BGRA upload took about 8 ms per frame at 2560×1080 and may not fit a frame interval at 4K.
 
 ## Performance

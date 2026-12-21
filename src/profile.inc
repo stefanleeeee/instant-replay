@@ -6,7 +6,8 @@ struct LoopStats {
     int64_t wall = 0;   // microseconds covered by the window
     int64_t thread = 0; // CPU time of the capture thread in the window, microseconds
     int64_t total[StageCount]{}, peak[StageCount]{};
-    uint64_t ticks = 0, fresh = 0, dropped = 0;
+    // late: frames encoded a whole interval or more after their slot while catching up.
+    uint64_t ticks = 0, fresh = 0, dropped = 0, late = 0;
     // Bytes: GPU to system memory (staging copies), system memory to GPU (encoder uploads),
     // copies inside video memory, and compressed output.
     uint64_t toHost = 0, toDevice = 0, onDevice = 0, encoded = 0;

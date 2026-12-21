@@ -57,7 +57,7 @@ Hotkeys 1–3 and tray menu items share `WM_COMMAND` IDs: 1 save, 2 start/stop, 
 
 Every iteration:
 
-1. **Pacing.** Sleep until the tick for the configured FPS. Late ticks are skipped and counted in `drops`.
+1. **Pacing.** Sleep until the tick for the configured FPS. Late ticks are encoded back to back, so timestamps stay contiguous and the file has a constant frame rate. Editors such as Kdenlive treat even one missing frame as variable frame rate. Only a stall longer than a quarter of a second skips ticks; those are counted in `drops`, and the profiler counts catch-up frames as `late`.
 2. **Capture.** `Screen::read` calls `AcquireNextFrame(0)`. With no new image the previous frame is encoded again, so output stays at a constant frame rate.
 3. **Route** (chosen once in `VideoPath::init`):
    - **D3D11.** The display adapter matches the encoder (NVIDIA + NVENC, AMD + AMF, Intel + QSV). The frame is copied, or converted to NV12 by `ID3D11VideoProcessor` (AMF, QSV), into the encoder's pool without leaving the GPU. For QSV, the D3D11 pool is mapped into a derived QSV pool (`av_hwframe_map`).
