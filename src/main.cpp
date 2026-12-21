@@ -4,6 +4,7 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <shellapi.h>
+#include <avrt.h>
 #include <atomic>
 #include <thread>
 #include <mutex>
@@ -29,6 +30,8 @@ atomic_bool live, stopAll, mic, testing;
 atomic_int saves, pending;
 atomic_ulong drops, mb, frames;
 atomic_int aw, ah, sound;
+// Scheduling boosts in effect: 1 = MMCSS on the capture thread, 2 = raised GPU thread priority.
+atomic_int boost;
 wstring get(const wchar_t *s, const wchar_t *k, const wchar_t *d = L"") {
     wchar_t b[2048];
     GetPrivateProfileStringW(s, k, d, b, 2048, ini.c_str());
@@ -68,7 +71,6 @@ struct Screen {
     Com<ID3D11Device> d;
     Com<ID3D11DeviceContext> c;
     Com<IDXGIOutputDuplication> dup;
-    Com<ID3D11Texture2D> tex;
     Com<ID3D11Texture2D> vpSource;
     Com<ID3D11VideoProcessorInputView> vpView;
     Com<ID3D11VideoDevice> videoDevice;
@@ -157,6 +159,13 @@ struct Screen {
                                         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
                                         &d.p, nullptr, &c.p));
                 check(out->DuplicateOutput(d.p, &dup.p));
+                // Lets duplication and conversion work compete with a game's rendering. Best effort:
+                // drivers may ignore or refuse it, and capture works the same without it.
+                Com<IDXGIDevice> dxgi;
+                if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&dxgi.p))) && SUCCEEDED(dxgi->SetGPUThreadPriority(7)))
+                    boost |= 2;
+                else
+                    boost &= ~2;
                 DXGI_OUTDUPL_DESC dd{};
                 dup->GetDesc(&dd);
                 w = dd.ModeDesc.Width;
@@ -165,8 +174,12 @@ struct Screen {
             }
         }
     }
+    // System-memory path: copies rotate through three staging textures and each copy is mapped
+    // on a later call, so Map seldom stalls on the GPU. Frames are delayed by one capture interval.
+    Com<ID3D11Texture2D> staging[3];
+    int shown = -1, pending = -1;
     void ensureStaging() {
-        if (tex.p)
+        if (staging[0].p)
             return;
         D3D11_TEXTURE2D_DESC td{};
         td.Width = w;
@@ -175,11 +188,29 @@ struct Screen {
         td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         td.Usage = D3D11_USAGE_STAGING;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        check(d->CreateTexture2D(&td, nullptr, &tex.p));
+        for (auto &t : staging)
+            check(d->CreateTexture2D(&td, nullptr, &t.p));
+    }
+    void present(AVFrame *v, int i) {
+        if (shown >= 0)
+            c->Unmap(staging[shown].p, 0);
+        shown = -1;
+        D3D11_MAPPED_SUBRESOURCE m{};
+        check(c->Map(staging[i].p, 0, D3D11_MAP_READ, 0, &m));
+        shown = i;
+        mapped = true;
+        v->data[0] = (uint8_t *)m.pData;
+        v->linesize[0] = m.RowPitch;
+    }
+    void presentPending(AVFrame *v) {
+        if (pending < 0)
+            return;
+        present(v, pending);
+        pending = -1;
     }
     ~Screen() {
-        if (mapped && !gpu)
-            c->Unmap(tex.p, 0);
+        if (shown >= 0)
+            c->Unmap(staging[shown].p, 0);
     }
     bool read(AVFrame *v, int tick) {
         if (testing) {
@@ -195,8 +226,10 @@ struct Screen {
         Com<IDXGIResource> r;
         DXGI_OUTDUPL_FRAME_INFO info{};
         auto hr = dup->AcquireNextFrame(0, &info, &r.p);
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            presentPending(v);
             return mapped;
+        }
         check(hr);
         if (!mapped || info.LastPresentTime.QuadPart) {
             Com<ID3D11Texture2D> src;
@@ -209,20 +242,22 @@ struct Screen {
                 mapped = true;
                 return true;
             }
-            if (mapped) {
-                c->Unmap(tex.p, 0);
-                mapped = false;
-            }
             ensureStaging();
-            c->CopyResource(tex.p, src.p);
+            int next = 0;
+            while (next == shown || next == pending)
+                next++;
+            c->CopyResource(staging[next].p, src.p);
             check(dup->ReleaseFrame());
-            D3D11_MAPPED_SUBRESOURCE m{};
-            check(c->Map(tex.p, 0, D3D11_MAP_READ, 0, &m));
-            mapped = true;
-            v->data[0] = (uint8_t *)m.pData;
-            v->linesize[0] = m.RowPitch;
-        } else
+            if (!mapped) {
+                present(v, next); // First frame: nothing older to show, so wait for this copy.
+                return true;
+            }
+            presentPending(v);
+            pending = next;
+        } else {
             check(dup->ReleaseFrame());
+            presentPending(v);
+        }
         return true;
     }
 };
@@ -376,6 +411,8 @@ struct AudioCapture {
     }
     void run() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        DWORD task = 0;
+        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Audio", &task);
         DWORD pid = 0;
         int64_t refresh = 0;
         while (!stop) {
@@ -405,6 +442,8 @@ struct AudioCapture {
         app.close();
         sessions.clear();
         sound = 0;
+        if (mmcss)
+            AvRevertMmThreadCharacteristics(mmcss);
         CoUninitialize();
     }
 };
@@ -815,6 +854,12 @@ void record(History &history) {
 void worker() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     timeBeginPeriod(1);
+    // MMCSS keeps the capture loop scheduled on time when the CPU is busy, without the
+    // starvation risk of a realtime priority class.
+    DWORD task = 0;
+    HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Capture", &task);
+    if (mmcss)
+        boost |= 1;
     History history;
     int failures = 0, simulated = 0;
     while (live) {
@@ -844,6 +889,9 @@ void worker() {
                 Sleep(100);
         }
     }
+    if (mmcss)
+        AvRevertMmThreadCharacteristics(mmcss);
+    boost &= ~1;
     timeEndPeriod(1);
     CoUninitialize();
 }

@@ -174,14 +174,15 @@ void diagnostics(HWND h) {
     swprintf_s(report,
                L"Instant Replay " IR_VERSION L"\nDXGI → %ls → %ls / %ls\n%d × %d     %d FPS\nCPU %.1f%%    "
                L"RAM %lu MiB    VRAM %ls\n%ls %lu     %ls %lu\n%ls %d s / %lu "
-               L"MiB\n%ls %d\n%ls %ls   %ls %ls   App %ls\nHRESULT 0x%08lX",
+               L"MiB\n%ls %d\n%ls %ls   %ls %ls   App %ls\nMMCSS %ls   GPU priority %ls\nHRESULT 0x%08lX",
                gpuRoute ? L"D3D11" : L"RAM", engines[backend], formats[codecId], aw.load(), ah.load(),
                actualFps.load(), cpuPercent, (unsigned long)(mem.WorkingSetSize >> 20),
                gpu < 0 ? L"N/A" : (to_wstring(gpu) + L" MiB").c_str(), tr(L"Кадров", L"Frames"),
                frames.load(), tr(L"Пропущено", L"Dropped"), drops.load(), tr(L"Буфер", L"Buffer"),
                buffered.load(), mb.load(), tr(L"Очередь", L"Queue"), pending.load(),
                tr(L"Система", L"System"), sound & 1 ? L"ON" : L"OFF", tr(L"Микрофон", L"Mic"),
-               sound & 2 ? L"ON" : L"OFF", sound & 4 ? L"ON" : L"OFF", err.load());
+               sound & 2 ? L"ON" : L"OFF", sound & 4 ? L"ON" : L"OFF", boost & 1 ? L"ON" : L"OFF",
+               boost & 2 ? L"ON" : L"OFF", err.load());
     wstring ask = wstring(report) + tr(L"\n\nЭкспортировать отчёт без имён и путей рядом с EXE?",
                                        L"\n\nExport a report without names or paths next to the EXE?");
     if (MessageBoxW(h, ask.c_str(), tr(L"Диагностика", L"Diagnostics"), MB_YESNO | MB_DEFBUTTON2) == IDYES) {
