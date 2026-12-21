@@ -9,6 +9,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <deque>
+#include <vector>
 #include <filesystem>
 #include <algorithm>
 #include <memory>
@@ -217,16 +218,67 @@ struct Screen {
     }
 };
 #include "process_audio.inc"
+// Interleaved stereo samples handed from the audio thread to the capture thread.
+// When full, the oldest samples are dropped so playback stays close to real time.
+struct Ring {
+    mutex lock;
+    vector<float> data;
+    size_t head = 0, count = 0;
+    explicit Ring(size_t capacity = 48000) : data(capacity) {}
+    void push(const float *src, size_t n, float gain) {
+        lock_guard l(lock);
+        size_t cap = data.size();
+        if (n > cap) {
+            if (src)
+                src += n - cap;
+            n = cap;
+        }
+        if (count + n > cap) {
+            size_t drop = count + n - cap;
+            head = (head + drop) % cap;
+            count -= drop;
+        }
+        size_t tail = (head + count) % cap;
+        for (size_t i = 0; i < n; i++) {
+            data[tail] = src ? src[i] * gain : 0.f;
+            if (++tail == cap)
+                tail = 0;
+        }
+        count += n;
+    }
+    // Fills dst with n samples; missing samples are silence.
+    void pop(float *dst, size_t n) {
+        lock_guard l(lock);
+        size_t take = min(n, count), cap = data.size();
+        for (size_t i = 0; i < take; i++) {
+            dst[i] = data[head];
+            if (++head == cap)
+                head = 0;
+        }
+        count -= take;
+        fill(dst + take, dst + n, 0.f);
+    }
+    size_t size() {
+        lock_guard l(lock);
+        return count;
+    }
+    void clear() {
+        lock_guard l(lock);
+        head = count = 0;
+    }
+};
 struct Input {
     Com<IAudioClient> a;
     Com<IAudioCaptureClient> cap;
-    deque<float> q;
+    // Created before the audio thread starts and never reassigned while it runs.
+    shared_ptr<Ring> ring = make_shared<Ring>();
     int64_t next = 0;
     float gain = 1;
+    void reserve(size_t capacity) { ring = make_shared<Ring>(capacity); }
     void close() {
         cap.reset();
         a.reset();
-        q.clear();
+        ring->clear();
     }
     void open(bool m, DWORD pid, bool exclude) {
         if (pid)
@@ -270,13 +322,8 @@ struct Input {
                 if (hr == AUDCLNT_S_BUFFER_EMPTY)
                     break;
                 check(hr);
-                if (flags & AUDCLNT_BUFFERFLAGS_SILENT)
-                    q.insert(q.end(), 2 * n, 0.f);
-                else
-                    q.insert(q.end(), (float *)b, (float *)b + 2 * n);
+                ring->push(flags & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : (float *)b, 2 * size_t(n), gain);
                 check(cap->ReleaseBuffer(n));
-                while (q.size() > 9600)
-                    q.pop_front();
             }
         } catch (long) {
             close();
@@ -284,14 +331,74 @@ struct Input {
         }
     }
     float pop() {
-        if (q.empty())
-            return 0;
-        float v = q.front();
-        q.pop_front();
-        return v * gain;
+        float v;
+        ring->pop(&v, 1);
+        return v;
     }
+    bool empty() { return !ring->size(); }
 };
 #include "sessions.inc"
+// Owns every WASAPI client. Opening a process loopback client can block for up to 2 s,
+// and process discovery takes snapshots, so neither runs on the capture thread.
+struct AudioCapture {
+    Input sys, m, app;
+    AppSessions sessions;
+    int tracks = 1;
+    bool systemOn = true;
+    wstring firstName, secondName;
+    atomic_bool stop{false};
+    thread poller;
+    void start(int count, bool system, wstring first, wstring second, size_t capacity) {
+        tracks = count;
+        systemOn = system;
+        firstName = std::move(first);
+        secondName = std::move(second);
+        sys.reserve(capacity);
+        m.reserve(capacity);
+        app.reserve(capacity);
+        sessions.second.reserve(capacity);
+        sessions.capacity = capacity;
+        poller = thread([this] { run(); });
+    }
+    ~AudioCapture() {
+        stop = true;
+        if (poller.joinable())
+            poller.join();
+    }
+    void run() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        DWORD pid = 0;
+        int64_t refresh = 0;
+        while (!stop) {
+            auto now = us();
+            if (tracks >= 4 && systemOn && now >= refresh) {
+                auto found = processTree(firstName);
+                if (found != pid) {
+                    sys.close();
+                    app.close();
+                    pid = found;
+                }
+                if (tracks == 5)
+                    sessions.refresh(pid, processTree(secondName));
+                refresh = now + 2000000;
+            }
+            sys.poll(systemOn, false, now, tracks == 5 ? 0 : pid, true);
+            if (tracks == 5 && systemOn)
+                sessions.poll(now);
+            app.poll(systemOn && pid, false, now, pid);
+            m.poll(mic, true, now);
+            sound = (sys.cap.p ? 1 : 0) + (m.cap.p ? 2 : 0) + (app.cap.p ? 4 : 0);
+            Sleep(5);
+        }
+        // Release COM objects on the thread that created them, before leaving the apartment.
+        sys.close();
+        m.close();
+        app.close();
+        sessions.clear();
+        sound = 0;
+        CoUninitialize();
+    }
+};
 using Packet = shared_ptr<AVPacket>;
 using Params = shared_ptr<AVCodecParameters>;
 struct Codec {
@@ -541,10 +648,6 @@ void record(History &history) {
         av_channel_layout_default(&af->ch_layout, 2);
         check(av_frame_get_buffer(af, 0));
     }
-    Input sys, m, app;
-    AppSessions sessions;
-    DWORD pid = 0;
-    int64_t refresh = 0;
     auto executable = get(L"Audio", L"Application");
     auto split = executable.find(L';');
     wstring secondName;
@@ -553,6 +656,15 @@ void record(History &history) {
         executable.resize(split);
     }
     bool systemOn = yes(L"Audio", L"SystemAudio", true);
+    // Hold at least half a second, or three frame intervals at low FPS, so a slow frame does not lose sound.
+    size_t capacity = 2 * size_t(max(24000, 3 * 48000 / fps));
+    AudioCapture capture;
+    if (!testing)
+        capture.start(tracks, systemOn, executable, secondName, capacity);
+    auto sysRing = capture.sys.ring, appRing = capture.app.ring, micRing = capture.m.ring,
+         secondRing = capture.sessions.second.ring;
+    vector<shared_ptr<Ring>> otherRings;
+    vector<float> sysBuf(2048), appBuf(2048), micBuf(2048), secondBuf(2048), otherBuf(2048), scratch(2048);
     auto videoParams = v.params(), audioParams = audio[0].params();
     auto dir = testing ? fs::path(L"test") : outputFolder();
     int64_t start = us(), tick = 0, sample = 0;
@@ -607,46 +719,46 @@ void record(History &history) {
         if (!tick)
             eventLog("ready", 0);
         stage = "audio";
-        if (tracks >= 4 && systemOn && !testing && now >= refresh) {
-            auto found = processTree(executable);
-            if (found != pid) {
-                sys.close();
-                app.close();
-                pid = found;
-            }
-            if (tracks == 5)
-                sessions.refresh(pid, processTree(secondName));
-            refresh = now + 2000000;
-        }
-        sys.poll(!testing && systemOn, false, now, tracks == 5 ? 0 : pid, true);
-        if (tracks == 5 && !testing && systemOn)
-            sessions.poll(now);
-        app.poll(!testing && systemOn && pid, false, now, pid);
-        m.poll(!testing && mic, true, now);
-        sound = (sys.cap.p ? 1 : 0) + (m.cap.p ? 2 : 0) + (app.cap.p ? 4 : 0);
         while (sample + 1024 <= (tick + 1) * 48000 / fps) {
             for (int n = 0; n < tracks; n++) {
                 auto f = audio[n].f;
                 check(av_frame_make_writable(f));
                 f->pts = sample;
             }
+            if (!testing) {
+                sysRing->pop(sysBuf.data(), 2048);
+                micRing->pop(micBuf.data(), 2048);
+                if (tracks >= 4)
+                    appRing->pop(appBuf.data(), 2048);
+                if (tracks == 5) {
+                    secondRing->pop(secondBuf.data(), 2048);
+                    fill(otherBuf.begin(), otherBuf.end(), 0.f);
+                    capture.sessions.sources(otherRings);
+                    for (auto &ring : otherRings) {
+                        ring->pop(scratch.data(), 2048);
+                        for (int i = 0; i < 2048; i++)
+                            otherBuf[i] += scratch[i];
+                    }
+                }
+            }
             for (int k = 0; k < 1024; k++)
                 for (int j = 0; j < 2; j++) {
+                    int at = 2 * k + j;
                     float left = shortTest && sample + k < 48000 ? 0
                                  : testing                       ? float(.1 * sin((sample + k) * .0576))
-                                                                 : sys.pop();
+                                                                 : sysBuf[at];
                     float isolated = tracks < 4 ? 0
                                      : testing  ? float(.08 * sin((sample + k) * .1728))
-                                                : app.pop();
+                                                : appBuf[at];
                     float chat = tracks != 5 ? 0
                                  : testing   ? float(.05 * sin((sample + k) * .251))
-                                             : sessions.second.pop();
+                                             : secondBuf[at];
                     float others = tracks != 5 ? 0
                                    : testing   ? float(.06 * sin((sample + k) * .355))
-                                               : sessions.pop();
+                                               : otherBuf[at];
                     float voice = shortTest && sample + k < 48000 ? 0
                                   : testing                       ? float(.1 * sin((sample + k) * .1152))
-                                                                  : m.pop();
+                                                                  : micBuf[at];
                     for (int n = 0; n < tracks; n++) {
                         float val = tracks == 5   ? (n == 0   ? left + voice
                                                      : n == 1 ? isolated
@@ -751,7 +863,7 @@ int probe() {
             input.poll(true, false, us());
             if (input.cap.p)
                 result |= 2;
-            while (!input.q.empty())
+            while (!input.empty())
                 if (abs(input.pop()) > .0001f)
                     result |= 4;
         }
@@ -989,7 +1101,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
             for (int i = 0; i < 90; i++) {
                 Sleep(15);
                 source.poll(true, false, us(), GetCurrentProcessId());
-                while (!source.q.empty())
+                while (!source.empty())
                     if (abs(source.pop()) > .0001f)
                         status = 1;
             }

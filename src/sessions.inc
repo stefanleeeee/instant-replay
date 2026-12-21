@@ -6,6 +6,26 @@ struct AppSessions {
     std::map<DWORD, unique_ptr<Input>> other;
     Input second;
     DWORD secondPid = 0;
+    size_t capacity = 48000;
+    // Rings of `other`, published for the capture thread.
+    mutex lock;
+    vector<shared_ptr<Ring>> rings;
+    void publish() {
+        vector<shared_ptr<Ring>> next;
+        for (auto &[pid, input] : other)
+            next.push_back(input->ring);
+        lock_guard l(lock);
+        rings.swap(next);
+    }
+    void sources(vector<shared_ptr<Ring>> &out) {
+        lock_guard l(lock);
+        out = rings;
+    }
+    void clear() {
+        second.close();
+        other.clear();
+        publish();
+    }
     void refresh(DWORD first, DWORD next) {
         if (next != secondPid) {
             second.close();
@@ -56,21 +76,19 @@ struct AppSessions {
             }
             erase_if(other, [&](auto &it) { return !wanted.contains(it.first); });
             for (auto pid : wanted)
-                if (!other.contains(pid))
-                    other[pid] = make_unique<Input>();
+                if (!other.contains(pid)) {
+                    auto input = make_unique<Input>();
+                    input->reserve(capacity);
+                    other[pid] = std::move(input);
+                }
         } catch (long) {
             other.clear();
         }
+        publish();
     }
     void poll(int64_t now) {
         second.poll(secondPid != 0, false, now, secondPid);
         for (auto &[pid, input] : other)
             input->poll(true, false, now, pid);
-    }
-    float pop() {
-        float result = 0;
-        for (auto &[pid, input] : other)
-            result += input->pop();
-        return result;
     }
 };
