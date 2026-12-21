@@ -62,11 +62,16 @@ template <class T> struct Com {
     T *operator->() { return p; }
 };
 int64_t us() {
-    LARGE_INTEGER t, f;
+    static const int64_t f = [] {
+        LARGE_INTEGER v;
+        QueryPerformanceFrequency(&v);
+        return v.QuadPart;
+    }();
+    LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
-    QueryPerformanceFrequency(&f);
-    return t.QuadPart / f.QuadPart * 1000000 + t.QuadPart % f.QuadPart * 1000000 / f.QuadPart;
+    return t.QuadPart / f * 1000000 + t.QuadPart % f * 1000000 / f;
 }
+#include "profile.inc"
 struct Screen {
     Com<ID3D11Device> d;
     Com<ID3D11DeviceContext> c;
@@ -196,7 +201,10 @@ struct Screen {
             c->Unmap(staging[shown].p, 0);
         shown = -1;
         D3D11_MAPPED_SUBRESOURCE m{};
-        check(c->Map(staging[i].p, 0, D3D11_MAP_READ, 0, &m));
+        {
+            Span span(MapWait); // Time the CPU waits for the GPU copy to finish.
+            check(c->Map(staging[i].p, 0, D3D11_MAP_READ, 0, &m));
+        }
         shown = i;
         mapped = true;
         v->data[0] = (uint8_t *)m.pData;
@@ -225,7 +233,11 @@ struct Screen {
         }
         Com<IDXGIResource> r;
         DXGI_OUTDUPL_FRAME_INFO info{};
-        auto hr = dup->AcquireNextFrame(0, &info, &r.p);
+        HRESULT hr;
+        {
+            Span span(Acquire);
+            hr = dup->AcquireNextFrame(0, &info, &r.p);
+        }
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             presentPending(v);
             return mapped;
@@ -234,10 +246,17 @@ struct Screen {
         if (!mapped || info.LastPresentTime.QuadPart) {
             Com<ID3D11Texture2D> src;
             check(r->QueryInterface(IID_PPV_ARGS(&src.p)));
+            prof.live.fresh++;
+            size_t frameBytes = size_t(w) * h * 4;
             if (gpu) {
-                av_frame_unref(v);
-                check(av_hwframe_get_buffer(gpu, v, 0));
-                transfer(v, src.p);
+                {
+                    Span span(Copy);
+                    av_frame_unref(v);
+                    check(av_hwframe_get_buffer(gpu, v, 0));
+                    transfer(v, src.p);
+                }
+                // The video processor path first copies into its own source texture.
+                prof.live.onDevice += processor.p ? 2 * frameBytes : frameBytes;
                 check(dup->ReleaseFrame());
                 mapped = true;
                 return true;
@@ -246,7 +265,11 @@ struct Screen {
             int next = 0;
             while (next == shown || next == pending)
                 next++;
-            c->CopyResource(staging[next].p, src.p);
+            {
+                Span span(Copy);
+                c->CopyResource(staging[next].p, src.p);
+            }
+            prof.live.toHost += frameBytes;
             check(dup->ReleaseFrame());
             if (!mapped) {
                 present(v, next); // First frame: nothing older to show, so wait for this copy.
@@ -470,6 +493,7 @@ struct Codec {
     }
 };
 #include "video.inc"
+#include "sampler.inc"
 struct Job {
     Params video, audio;
     deque<Packet> packets;
@@ -733,23 +757,28 @@ void record(History &history) {
                 started = true;
             }
             history.bytes += p->size;
+            prof.live.encoded += p->size;
             history.clips.back().packets.push_back(p);
         }
     };
     while (live) {
         auto now = us();
         auto wait = start + tick * 1000000 / fps - now;
+        prof.tick(now);
         if (wait > 0) {
+            Span span(Idle);
             this_thread::sleep_for(chrono::microseconds(wait));
             continue;
         }
         auto actual = (now - start) * fps / 1000000;
         if (actual > tick) {
             drops += actual - tick;
+            prof.live.dropped += actual - tick;
             tick = actual;
         }
         stage = "DXGI-frame";
         if (!sc.read(input, int(tick))) {
+            Span span(Idle);
             Sleep(10);
             start = us();
             tick = 0;
@@ -758,15 +787,26 @@ void record(History &history) {
         if (shortTest && tick < fps + 3)
             memset(input->data[0], tick < fps ? 0 : 255, input->linesize[0] * sc.h);
         stage = "video-frame";
-        path.prepare(v.f);
+        {
+            Span span(Convert);
+            path.prepare(v.f);
+        }
         v.f->pts = tick;
-        encode(v, 0);
+        {
+            Span span(Encode);
+            encode(v, 0);
+        }
+        // Frames in system memory are uploaded to the encoder: BGRA, or NV12 after swscale.
+        if (!sc.gpu && !testing)
+            prof.live.toDevice += size_t(sc.w) * sc.h * (path.convert ? 3 : 8) / 2;
+        prof.live.ticks++;
         frames++;
         if (err.exchange(0))
             PostMessage(win, WM_APP + 4, 0, 0);
         if (!tick)
             eventLog("ready", 0);
         stage = "audio";
+        auto mixStart = us();
         while (sample + 1024 <= (tick + 1) * 48000 / fps) {
             for (int n = 0; n < tracks; n++) {
                 auto f = audio[n].f;
@@ -827,6 +867,8 @@ void record(History &history) {
                 encode(audio[n], n + 1);
             sample += 1024;
         }
+        auto bufferStart = us();
+        prof.add(AudioMix, bufferStart - mixStart);
         history.trim(now - (sec + 1) * 1000000LL, limit);
         if (history.clips.empty())
             started = false;
@@ -847,6 +889,7 @@ void record(History &history) {
                 live = false;
         }
         history.save();
+        prof.add(Buffer, us() - bufferStart);
         tick++;
     }
 }
@@ -861,6 +904,7 @@ void worker() {
     if (mmcss)
         boost |= 1;
     History history;
+    prof.reset();
     int failures = 0, simulated = 0;
     while (live) {
         auto before = frames.load();
@@ -1233,6 +1277,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
                 testing = true;
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             configure();
+            startProfiler();
             tip(NIM_ADD);
             SetTimer(win, 43, 1000, nullptr);
             if (hot || yes(L"General", L"StartBufferOnLaunch", false))
@@ -1247,6 +1292,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
             }
             if (live)
                 toggle();
+            stopProfiler();
             Shell_NotifyIconW(NIM_DELETE, &icon);
             DestroyWindow(win);
             CoUninitialize();

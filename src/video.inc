@@ -40,12 +40,15 @@ struct VideoPath {
         source->width = sc.w;
         source->height = sc.h;
         source->format = AV_PIX_FMT_BGRA;
+        // Debug switch: always take the system-memory route, e.g. to profile it on a single-GPU machine.
+        bool forceRam = yes(L"Capture", L"ForceSystemMemory");
         long last = -1;
         for (int engine = 1; engine <= 3; engine++) {
             if (requested && requested != engine)
                 continue;
-            bool same = !testing && ((engine == 1 && sc.vendor == 0x10de) || (engine == 2 && sc.vendor == 0x1002) ||
-                                     (engine == 3 && sc.vendor == 0x8086));
+            bool same = !testing && !forceRam &&
+                        ((engine == 1 && sc.vendor == 0x10de) || (engine == 2 && sc.vendor == 0x1002) ||
+                         (engine == 3 && sc.vendor == 0x8086));
             for (int direct = same; direct >= 0; --direct)
                 try {
                     string name = string(kind == 1   ? "hevc"

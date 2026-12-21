@@ -183,7 +183,8 @@ void diagnostics(HWND h) {
                tr(L"Система", L"System"), sound & 1 ? L"ON" : L"OFF", tr(L"Микрофон", L"Mic"),
                sound & 2 ? L"ON" : L"OFF", sound & 4 ? L"ON" : L"OFF", boost & 1 ? L"ON" : L"OFF",
                boost & 2 ? L"ON" : L"OFF", err.load());
-    wstring ask = wstring(report) + tr(L"\n\nЭкспортировать отчёт без имён и путей рядом с EXE?",
+    wstring full = wstring(report) + profileSummary();
+    wstring ask = full + tr(L"\n\nЭкспортировать отчёт без имён и путей рядом с EXE?",
                                        L"\n\nExport a report without names or paths next to the EXE?");
     if (MessageBoxW(h, ask.c_str(), tr(L"Диагностика", L"Diagnostics"), MB_YESNO | MB_DEFBUTTON2) == IDYES) {
         auto path = fs::path(ini).parent_path() / (L"Report-" + to_wstring(GetTickCount64()) + L".txt");
@@ -191,7 +192,7 @@ void diagnostics(HWND h) {
         if (f) {
             unsigned short bom = 0xfeff;
             fwrite(&bom, 2, 1, f);
-            fwrite(report, sizeof(wchar_t), wcslen(report), f);
+            fwrite(full.c_str(), sizeof(wchar_t), full.size(), f);
             fclose(f);
         }
         MessageBoxW(h, path.c_str(), f ? L"Instant Replay" : L"Error", MB_OK);
