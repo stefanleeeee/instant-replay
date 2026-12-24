@@ -507,6 +507,30 @@ struct Codec {
 };
 #include "video.inc"
 #include "sampler.inc"
+// Title of an application track: the executable name without spaces around it and ".exe".
+string appTitle(wstring name) {
+    auto first = name.find_first_not_of(L" \t");
+    if (first == wstring::npos)
+        return {};
+    name = name.substr(first, name.find_last_not_of(L" \t") - first + 1);
+    if (name.size() > 4 && !_wcsicmp(name.c_str() + name.size() - 4, L".exe"))
+        name.resize(name.size() - 4);
+    auto text = fs::path(name).u8string();
+    return {text.begin(), text.end()};
+}
+// Role (handler_name) and title of audio track `index`, counted from 1. See AUDIO-CONTRACT.md:
+// players find tracks by the exact role, so change the contract before the names.
+pair<string, string> trackName(int tracks, int index, const vector<string> &apps) {
+    if (index == 1 && tracks != 2)
+        return {"mix", "mix"};
+    if (index == tracks)
+        return {"mic-1", "mic-1"};
+    if (index == tracks - 1)
+        return {"other", "other"};
+    size_t n = index - 1; // Applications follow the mix.
+    auto role = "app-" + to_string(n);
+    return {role, n <= apps.size() && !apps[n - 1].empty() ? apps[n - 1] : role};
+}
 struct Job {
     Params video, audio;
     deque<Packet> packets;
@@ -515,6 +539,7 @@ struct Job {
     int tracks;
     bool mkv;
     int64_t start;
+    vector<string> apps; // Titles of the app-N tracks.
     void write(const deque<Job> &chunks) {
 
         fs::create_directories(dir);
@@ -539,17 +564,9 @@ struct Job {
                 auto s = avformat_new_stream(o, nullptr);
                 check(avcodec_parameters_copy(s->codecpar, p.get()));
                 if (index) {
-                    static const char *stems[] = {"", "Mix", "App 1", "App 2", "Other apps", "Microphone"};
-                    const char *label = tracks == 5                                  ? stems[index]
-                                        : tracks == 4                                ? (index == 1   ? "Mix"
-                                                                                        : index == 2 ? "Application"
-                                                                                        : index == 3 ? "Other apps"
-                                                                                                     : "Microphone")
-                                        : tracks == 1 || (tracks == 3 && index == 1) ? "Mix"
-                                        : index == tracks                            ? "Microphone"
-                                                                                     : "System";
-                    av_dict_set(&s->metadata, "title", label, 0);
-                    av_dict_set(&s->metadata, "handler_name", label, 0);
+                    auto [role, title] = trackName(tracks, index, apps);
+                    av_dict_set(&s->metadata, "title", title.c_str(), 0);
+                    av_dict_set(&s->metadata, "handler_name", role.c_str(), 0);
                     s->disposition = index == 1 ? AV_DISPOSITION_DEFAULT : 0;
                 }
                 s->time_base = {1, s->index ? 48000 : fps};
@@ -740,6 +757,7 @@ void record(History &history) {
         secondName = executable.substr(split + 1);
         executable.resize(split);
     }
+    const vector<string> apps{appTitle(executable), appTitle(secondName)};
     bool systemOn = yes(L"Audio", L"SystemAudio", true);
     // Hold at least half a second, or three frame intervals at low FPS, so a slow frame does not lose sound.
     size_t capacity = 2 * size_t(max(24000, 3 * 48000 / fps));
@@ -786,7 +804,7 @@ void record(History &history) {
             if (!started) {
                 if (!(p->flags & AV_PKT_FLAG_KEY))
                     continue;
-                history.clips.push_back({videoParams, audioParams, {}, dir, fps, tracks, mkv, start});
+                history.clips.push_back({videoParams, audioParams, {}, dir, fps, tracks, mkv, start, apps});
                 started = true;
                 clipStart = p->pts;
             }

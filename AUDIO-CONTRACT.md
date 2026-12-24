@@ -2,7 +2,7 @@
 
 Version 1, 2026-12-24. How Instant Replay (the **writer**) names the audio tracks of a clip, and how [premier-slop](https://github.com/MrMinyUkho/premier-slop) (the **reader**, a player and editor) understands them. Change this file first, then the code on either side.
 
-**Status:** premier-slop follows it since 1.0.0. Instant Replay does not write these names yet.
+**Status:** premier-slop follows it since 1.0.0. Instant Replay writes these names in the builds after 2026-12-24.
 
 The names used before this contract (`Mix`, `Application`, `App 1`, `App 2`, `Other apps`, `System`, `Microphone`) have no special meaning: such clips are ordinary files with several tracks.
 
@@ -66,6 +66,6 @@ So `mix` is the reference for "what was heard", and the separate tracks are for 
 
 ## To do in Instant Replay
 
-- [ ] Write the new names in `Job::write` (`src/main.cpp`): the name to `handler_name`, the executable name to `title` of `app-N`.
-- [ ] Update the names in both READMEs.
+- [x] Write the new names in `Job::write` (`src/main.cpp`): the name to `handler_name`, the executable name without `.exe` to `title` of `app-N`.
+- [x] Update the names in both READMEs.
 - [ ] Later: more than two applications and more than one microphone.

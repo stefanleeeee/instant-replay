@@ -23,7 +23,7 @@ The program is a **single translation unit**. `src/main.cpp` includes the `.inc`
 | `src/main.cpp` | Globals, INI helpers (`get`, `num`, `yes`), `check()`, `Com<T>`, `us()`. `Screen` (capture), `Ring`/`Input` (audio sources), `AudioCapture` (audio thread), `Codec`, `Job` (muxing a clip), `History` (the RAM buffer), `record()` (capture loop), `worker()` (restart loop), the tray window procedure, `wWinMain` and the test modes. |
 | `src/profile.inc` | Capture-loop profiler core: `Stage`, `LoopStats`, `Profiler prof`, `Span`. Included right after `us()`. |
 | `src/process_audio.inc` | Process tree lookup (`processTree`) and per-process loopback activation (`processClient`, `ActivateAudioInterfaceAsync`). The interfaces are declared by hand because older MinGW headers lack them. |
-| `src/sessions.inc` | `AppSessions`: "Other apps" and the second application for the five-track mode. Groups active audio sessions by process tree. |
+| `src/sessions.inc` | `AppSessions`: the `other` track and the second application for the five-track mode. Groups active audio sessions by process tree. |
 | `src/video.inc` | `VideoPath`: picks an encoder, opens it and sets up the frame route (D3D11, QSV mapping or CPU `swscale`). Encoder names `engines[]`, `formats[]`. Pipeline depth `Pipeline`. |
 | `src/sampler.inc` | Optional profiler thread (`[Diagnostics] Profile=true`): PDH GPU engine load, NVML PCIe throughput, CSV output, the diagnostics summary. |
 | `src/ui.inc` | Language (`tr`), hotkeys, startup shortcut, settings helpers, `vramMB`, `sampleStats`, the diagnostics dialog. |
