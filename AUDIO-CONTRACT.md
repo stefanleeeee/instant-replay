@@ -43,10 +43,10 @@ Later modes keep the same order: `mix`, all `app-N`, `other`, all `mic-N`.
 ## Rules for the writer
 
 1. If there is a `mix`, it is the first audio track and the only one with the `default` flag.
-2. Every track of the mode is present, even if the application is not running or the microphone is off. Such a track is silent.
+2. Every track of the mode is present, even if the application is not running, the microphone is off or `other` is switched off. Such a track is silent.
 3. All tracks share one clock: the same start and the same length. No shifts between them.
 4. A source has the same level in its own track and in `mix`, volume settings included.
-5. `app-N` is tied to its place in the settings. It does not change when the application restarts.
+5. `app-N` is tied to its place in the settings. It does not change when the application restarts. If another application is chosen while recording, the track continues with it and `title` lists both: `Discord, cs2`.
 
 ## Rules for the reader
 

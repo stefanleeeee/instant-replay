@@ -93,13 +93,127 @@ void configure() {
     mic = yes(L"Audio", L"Microphone");
     bindAll();
 }
+// Programs with a window on the taskbar: executable name and window title.
+map<wstring, wstring> windowPrograms() {
+    struct Search {
+        map<DWORD, wstring> names;
+        map<wstring, wstring> found;
+    } search;
+    HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (h == INVALID_HANDLE_VALUE)
+        return {};
+    PROCESSENTRY32W p{};
+    p.dwSize = sizeof(p);
+    if (Process32FirstW(h, &p))
+        do
+            search.names[p.th32ProcessID] = p.szExeFile;
+        while (Process32NextW(h, &p));
+    CloseHandle(h);
+    EnumWindows(
+        [](HWND w, LPARAM l) -> BOOL {
+            auto &search = *(Search *)l;
+            wchar_t title[128];
+            DWORD cloaked = 0, pid = 0;
+            auto style = GetWindowLongW(w, GWL_EXSTYLE);
+            if (!IsWindowVisible(w) || (style & WS_EX_TOOLWINDOW) ||
+                (GetWindow(w, GW_OWNER) && !(style & WS_EX_APPWINDOW)) || !GetWindowTextW(w, title, 128) ||
+                (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked))
+                return TRUE;
+            GetWindowThreadProcessId(w, &pid);
+            // Store apps are shown inside a window of another process.
+            if (!_wcsicmp(search.names[pid].c_str(), L"ApplicationFrameHost.exe"))
+                EnumChildWindows(
+                    w,
+                    [](HWND child, LPARAM out) -> BOOL {
+                        DWORD inner = 0;
+                        GetWindowThreadProcessId(child, &inner);
+                        if (inner == *(DWORD *)out)
+                            return TRUE;
+                        *(DWORD *)out = inner;
+                        return FALSE;
+                    },
+                    (LPARAM)&pid);
+            auto &name = search.names[pid];
+            // Every program started from Explorer is its child, so Explorer would mean all of them.
+            if (pid != GetCurrentProcessId() && !name.empty() && _wcsicmp(name.c_str(), L"explorer.exe") &&
+                _wcsicmp(name.c_str(), L"ApplicationFrameHost.exe"))
+                search.found.emplace(name, title);
+            return TRUE;
+        },
+        (LPARAM)&search);
+    return search.found;
+}
+bool writeApplications(const wstring &first, const wstring &second) {
+    auto text = second.empty() ? first : first + L";" + second;
+    return WritePrivateProfileStringW(L"Audio", L"Application", text.c_str(), ini.c_str());
+}
+void chooseApplication(int slot, const wstring &name) {
+    auto choice = AudioChoice::read();
+    auto &mine = slot ? choice.second : choice.first, &its = slot ? choice.first : choice.second;
+    if (!name.empty() && !_wcsicmp(name.c_str(), its.c_str()))
+        its = mine; // Taken from the other track: swap.
+    mine = name;
+    writeApplications(choice.first, choice.second);
+    audioVersion++;
+}
+HWND settingsWindow;
+void audioMenu(HMENU menu, vector<wstring> &programs) {
+    int tracks = num(L"Audio", L"Tracks", 1, 1, 5);
+    auto choice = AudioChoice::read();
+    bool usable = tracks >= 4 && !settingsWindow && yes(L"Audio", L"SystemAudio", true);
+    auto windows = usable ? windowPrograms() : map<wstring, wstring>{};
+    programs = {L""};
+    for (auto &name : {choice.first, choice.second}) // Selected ones are listed even when not running.
+        if (!name.empty() && find_if(windows.begin(), windows.end(), [&](auto &w) {
+                                 return !_wcsicmp(w.first.c_str(), name.c_str());
+                             }) == windows.end())
+            windows[name] = tr(L"окна нет", L"no window");
+    for (auto &[name, title] : windows)
+        if (programs.size() < 60)
+            programs.push_back(name);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    for (int slot = 0; slot < (tracks == 5 ? 2 : 1); slot++) {
+        auto &current = slot ? choice.second : choice.first;
+        auto label = wstring(tr(L"Приложение ", L"Application ")) + to_wstring(slot + 1) + L": " +
+                     (current.empty() ? tr(L"нет", L"none") : current.c_str());
+        if (!usable) {
+            AppendMenuW(menu, MF_GRAYED, 0, tr(L"Приложение отдельно: режим 4–5 дорожек", L"Separate app: needs 4–5 tracks"));
+            break;
+        }
+        HMENU list = CreatePopupMenu();
+        for (size_t i = 0; i < programs.size(); i++) {
+            wstring text = tr(L"Нет (тишина)", L"None (silence)");
+            if (i) {
+                auto title = windows[programs[i]];
+                if (title.size() > 40)
+                    title = title.substr(0, 39) + L"…";
+                for (size_t at = 0; (at = title.find(L'&', at)) != wstring::npos; at += 2)
+                    title.insert(at, 1, L'&');
+                text = programs[i] + L"\t" + title;
+            }
+            AppendMenuW(list, _wcsicmp(programs[i].c_str(), current.c_str()) ? 0 : MF_CHECKED,
+                        100 * (slot + 1) + i, text.c_str());
+        }
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)list, label.c_str());
+    }
+    AppendMenuW(menu, (usable ? 0 : MF_GRAYED) | (choice.other ? MF_CHECKED : 0), 5,
+                tr(L"Записывать остальные программы (other)", L"Record the other programs (other)"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+}
+void fillPrograms(HWND h, int id) {
+    wchar_t text[260];
+    GetDlgItemTextW(h, id, text, 260);
+    SendDlgItemMessageW(h, id, CB_RESETCONTENT, 0, 0);
+    SendDlgItemMessageW(h, id, CB_ADDSTRING, 0, (LPARAM)tr(L"(нет)", L"(none)"));
+    for (auto &[name, title] : windowPrograms())
+        SendDlgItemMessageW(h, id, CB_ADDSTRING, 0, (LPARAM)name.c_str());
+    SetDlgItemTextW(h, id, text);
+}
 void refreshEstimate(HWND h) {
     int n = SendDlgItemMessageW(h, 207, CB_GETCURSEL, 0, 0) + 1;
-    EnableWindow(GetDlgItem(h, 217), n >= 4);
-    SetDlgItemTextW(
-        h, 313,
-        n == 5 ? tr(L"Два приложения · cs2.exe;Discord.exe", L"Two apps · cs2.exe;Discord.exe")
-               : tr(L"Приложение для отдельной дорожки (.exe)", L"App for the isolated track (.exe)"));
+    for (int id : {217, 226})
+        EnableWindow(GetDlgItem(h, id), n >= 4);
+    EnableWindow(GetDlgItem(h, 225), n == 5);
     auto seconds = min(600u, GetDlgItemInt(h, 202, nullptr, FALSE));
     auto rate = min(50u, GetDlgItemInt(h, 203, nullptr, FALSE));
     auto size = seconds * (rate * 1000 + n * num(L"Audio", L"BitrateKbps", 192, 64, 320)) / 8388;

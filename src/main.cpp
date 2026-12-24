@@ -300,6 +300,27 @@ struct Screen {
 #include "process_audio.inc"
 // Interleaved stereo samples handed from the audio thread to the capture thread.
 // When full, the oldest samples are dropped so playback stays close to real time.
+wstring trimmed(const wstring &text) {
+    auto first = text.find_first_not_of(L" \t");
+    return first == wstring::npos ? L"" : text.substr(first, text.find_last_not_of(L" \t") - first + 1);
+}
+// What the separate tracks record. Can change while recording: the UI writes config.ini and
+// increases the version, the threads read it again.
+struct AudioChoice {
+    wstring first, second;
+    bool other = true;
+    static AudioChoice read() {
+        AudioChoice c;
+        auto names = get(L"Audio", L"Application");
+        auto split = names.find(L';');
+        c.first = trimmed(names.substr(0, split));
+        if (split != wstring::npos)
+            c.second = trimmed(names.substr(split + 1));
+        c.other = yes(L"Audio", L"RecordOther", true);
+        return c;
+    }
+};
+atomic_int audioVersion;
 // Audio is placed by its time: position = QPC time in 1/48000 s. Every source has its own delivery
 // delay, so the mixer reads this far behind the clock, when all of them have arrived.
 constexpr int64_t AudioDelay = 48000 / 5;
@@ -489,14 +510,11 @@ struct AudioCapture {
     AppSessions sessions;
     int tracks = 1;
     bool systemOn = true;
-    wstring firstName, secondName;
     atomic_bool stop{false};
     thread finder;
-    void start(int count, bool system, wstring first, wstring second, size_t capacity) {
+    void start(int count, bool system, size_t capacity) {
         tracks = count;
         systemOn = system;
-        firstName = std::move(first);
-        secondName = std::move(second);
         sys.start(capacity);
         m.start(capacity, true);
         app.start(capacity);
@@ -512,17 +530,24 @@ struct AudioCapture {
     void run() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         int64_t refresh = 0;
+        int version = audioVersion;
+        auto choice = AudioChoice::read();
         while (!stop) {
             auto now = us();
             bool created = sessions.changed();
+            if (int latest = audioVersion; latest != version) {
+                version = latest;
+                choice = AudioChoice::read();
+                refresh = 0;
+            }
             if (now >= refresh || created) {
-                DWORD pid = tracks >= 4 && systemOn ? processTree(firstName) : 0;
+                DWORD pid = tracks >= 4 && systemOn ? processTree(choice.first) : 0;
                 sys.set(systemOn);
                 app.set(pid, pid);
                 // Not "everything except the application": Windows interrupts that kind of capture for
                 // up to 60 ms whenever any program starts or stops playing.
                 if (tracks >= 4 && systemOn)
-                    sessions.refresh(pid, tracks == 5 ? processTree(secondName) : 0, now);
+                    sessions.refresh(pid, tracks == 5 ? processTree(choice.second) : 0, choice.other, now);
                 // A new session may be listed a little later.
                 refresh = now + (created ? 100000 : 2000000);
             }
@@ -558,10 +583,6 @@ struct Codec {
 };
 #include "video.inc"
 #include "sampler.inc"
-wstring trimmed(const wstring &text) {
-    auto first = text.find_first_not_of(L" \t");
-    return first == wstring::npos ? L"" : text.substr(first, text.find_last_not_of(L" \t") - first + 1);
-}
 // Title of an application track: the executable name without ".exe".
 string appTitle(wstring name) {
     if (name.size() > 4 && !_wcsicmp(name.c_str() + name.size() - 4, L".exe"))
@@ -590,7 +611,33 @@ struct Job {
     int tracks;
     bool mkv;
     int64_t start;
-    vector<string> apps; // Titles of the app-N tracks.
+    // Titles of the app-N tracks, each from a position in samples: the applications can be changed
+    // while recording.
+    vector<pair<int64_t, vector<string>>> apps;
+    // Titles for a file: every application heard on the track in these clips, "Discord, cs2".
+    static vector<string> titles(const deque<Job> &chunks) {
+        vector<string> result(2);
+        vector<vector<string>> seen(2);
+        for (auto &clip : chunks) {
+            int64_t from = clip.packets.front()->pts, to = from;
+            for (auto &p : clip.packets)
+                if (!p->stream_index)
+                    to = max(to, p->pts + 1);
+            for (size_t i = 0; i < clip.apps.size(); i++) {
+                if (clip.apps[i].first * clip.fps >= to * 48000 ||
+                    (i + 1 < clip.apps.size() && clip.apps[i + 1].first * clip.fps <= from * 48000))
+                    continue;
+                for (size_t n = 0; n < 2; n++) {
+                    auto &name = clip.apps[i].second[n];
+                    if (name.empty() || find(seen[n].begin(), seen[n].end(), name) != seen[n].end())
+                        continue;
+                    seen[n].push_back(name);
+                    result[n] += (result[n].empty() ? "" : ", ") + name;
+                }
+            }
+        }
+        return result;
+    }
     void write(const deque<Job> &chunks) {
 
         fs::create_directories(dir);
@@ -607,6 +654,7 @@ struct Job {
             if (!fs::exists(path) && !fs::exists(tmp))
                 break;
         }
+        const auto names = titles(chunks);
         AVFormatContext *o = nullptr;
         check(avformat_alloc_output_context2(&o, nullptr, mkv ? "matroska" : "mp4", nullptr));
         try {
@@ -615,7 +663,7 @@ struct Job {
                 auto s = avformat_new_stream(o, nullptr);
                 check(avcodec_parameters_copy(s->codecpar, p.get()));
                 if (index) {
-                    auto [role, title] = trackName(tracks, index, apps);
+                    auto [role, title] = trackName(tracks, index, names);
                     av_dict_set(&s->metadata, "title", title.c_str(), 0);
                     av_dict_set(&s->metadata, "handler_name", role.c_str(), 0);
                     s->disposition = index == 1 ? AV_DISPOSITION_DEFAULT : 0;
@@ -812,22 +860,18 @@ void record(History &history) {
         av_channel_layout_default(&af->ch_layout, 2);
         check(av_frame_get_buffer(af, 0));
     }
-    auto executable = get(L"Audio", L"Application");
-    auto split = executable.find(L';');
-    wstring secondName;
-    if (tracks == 5 && split != wstring::npos) {
-        secondName = executable.substr(split + 1);
-        executable.resize(split);
-    }
-    executable = trimmed(executable);
-    secondName = trimmed(secondName);
-    const vector<string> apps{appTitle(executable), appTitle(secondName)};
+    int audioSeen = audioVersion;
+    auto appTitles = [] {
+        auto choice = AudioChoice::read();
+        return vector<string>{appTitle(choice.first), appTitle(choice.second)};
+    };
+    auto apps = appTitles();
     bool systemOn = yes(L"Audio", L"SystemAudio", true);
     // A second, or more at low FPS, so a slow frame does not lose sound.
     size_t capacity = size_t(AudioDelay) + max(48000, 3 * 48000 / fps);
     AudioCapture capture;
     if (!testing)
-        capture.start(tracks, systemOn, executable, secondName, capacity);
+        capture.start(tracks, systemOn, capacity);
     auto sysRing = capture.sys.input.ring, appRing = capture.app.input.ring, micRing = capture.m.input.ring,
          secondRing = capture.sessions.second.input.ring;
     vector<shared_ptr<Ring>> otherRings;
@@ -868,7 +912,7 @@ void record(History &history) {
             if (!started) {
                 if (!(p->flags & AV_PKT_FLAG_KEY))
                     continue;
-                history.clips.push_back({videoParams, audioParams, {}, dir, fps, tracks, mkv, start, apps});
+                history.clips.push_back({videoParams, audioParams, {}, dir, fps, tracks, mkv, start, {{0, apps}}});
                 started = true;
                 clipStart = p->pts;
             }
@@ -1015,6 +1059,12 @@ void record(History &history) {
         if (!tick)
             eventLog("ready", 0);
         stage = "audio";
+        if (int latest = audioVersion; latest != audioSeen) {
+            audioSeen = latest;
+            apps = appTitles();
+            if (started)
+                history.clips.back().apps.push_back({(us() - start) * 6 / 125, apps});
+        }
         auto mixStart = us();
         mixAudio((tick + 1) * 48000 / fps - AudioDelay);
         auto bufferStart = us();
@@ -1186,6 +1236,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_APP + 1:
         if (l == WM_RBUTTONUP || l == WM_LBUTTONUP) {
             HMENU menu = CreatePopupMenu();
+            vector<wstring> programs; // Menu items 100... choose the first application, 200... the second.
             AppendMenuW(menu, live ? 0 : MF_GRAYED, 1, tr(L"Сохранить повтор", L"Save replay"));
             AppendMenuW(menu, 0, 2,
                         live ? tr(L"Остановить мгновенный повтор", L"Stop replay")
@@ -1193,6 +1244,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             AppendMenuW(menu, mic ? MF_CHECKED : 0, 3,
                         mic ? tr(L"Выключить микрофон", L"Mute microphone")
                             : tr(L"Включить микрофон", L"Enable microphone"));
+            audioMenu(menu, programs);
             AppendMenuW(menu, 0, 8, tr(L"Открыть папку с повторами", L"Open replay folder"));
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, 0, 4, tr(L"Настройки…", L"Settings…"));
@@ -1204,7 +1256,9 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             SetForegroundWindow(h);
             int id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, h, nullptr);
             DestroyMenu(menu);
-            if (id)
+            if (id >= 100)
+                chooseApplication(id / 100 - 1, programs[id % 100]);
+            else if (id)
                 PostMessage(h, WM_COMMAND, id, 0);
         }
         return 0;
@@ -1219,6 +1273,9 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     case WM_APP + 4:
         tip();
+        return 0;
+    case WM_APP + 5:
+        audioVersion++;
         return 0;
     case WM_APP + 3:
         if (err) {
@@ -1244,6 +1301,11 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         case 3:
             mic = !mic;
             tip();
+            break;
+        case 5:
+            WritePrivateProfileStringW(L"Audio", L"RecordOther", AudioChoice::read().other ? L"false" : L"true",
+                                       ini.c_str());
+            audioVersion++;
             break;
         case 4:
             DialogBoxW(GetModuleHandle(nullptr), MAKEINTRESOURCEW(101), h, settings);

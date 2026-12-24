@@ -52,8 +52,9 @@ Shared state is mostly global atomics at the top of `main.cpp`: `live`, `mic`, `
 | `WM_APP + 2` | Save finished (`wParam` = success) |
 | `WM_APP + 3` | Capture failed three times in a row |
 | `WM_APP + 4` | Error cleared, refresh the tooltip |
+| `WM_APP + 5` | Sent from outside: `[Audio] Application` or `RecordOther` was edited, read them again |
 
-Hotkeys 1–3 and tray menu items share `WM_COMMAND` IDs: 1 save, 2 start/stop, 3 microphone, 4 settings, 6 diagnostics, 7 exit, 8 open folder.
+Hotkeys 1–3 and tray menu items share `WM_COMMAND` IDs: 1 save, 2 start/stop, 3 microphone, 4 settings, 5 record `other`, 6 diagnostics, 7 exit, 8 open folder.
 
 ## The capture loop (`record`)
 
@@ -93,7 +94,7 @@ Every iteration:
 
 ## Settings
 
-`config.ini` next to the EXE. It is read with `GetPrivateProfileString` when needed, so most changes apply on the next capture start. The settings dialog writes only the keys it shows. Debug-only keys:
+`config.ini` next to the EXE. It is read with `GetPrivateProfileString` when needed, so most changes apply on the next capture start. `AudioChoice` (`[Audio] Application`, `RecordOther`) applies at once: the UI increases `audioVersion`, the audio finder retargets the feeds and `record` notes the new track titles in the clip. Saving the dialog restarts capture only if another capture setting changed. The settings dialog writes only the keys it shows. Debug-only keys:
 
 | Key | Effect |
 |---|---|

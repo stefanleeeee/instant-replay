@@ -9,10 +9,12 @@ INT_PTR CALLBACK settings(HWND h, UINT msg, WPARAM w, LPARAM) {
         return (INT_PTR)(light ? edit : bg);
     }
     if (msg == WM_DESTROY && h && win) {
+        settingsWindow = nullptr;
         bindAll();
         tip();
     }
     if (msg == WM_INITDIALOG) {
+        settingsWindow = h;
         SetDlgItemTextW(h, 321, L"Instant Replay   /   " IR_VERSION);
         SetWindowTextW(h, tr(L"Instant Replay  —  Настройки", L"Instant Replay  —  Settings"));
         if (english) {
@@ -34,7 +36,13 @@ INT_PTR CALLBACK settings(HWND h, UINT msg, WPARAM w, LPARAM) {
         CheckDlgButton(h, 219, dark);
         CheckDlgButton(h, 223, fs::exists(linkPath()));
         CheckDlgButton(h, 224, yes(L"General", L"StartBufferOnLaunch"));
-        SetDlgItemTextW(h, 217, get(L"Audio", L"Application", L"Discord.exe").c_str());
+        auto sources = AudioChoice::read();
+        for (int id : {217, 225}) {
+            fillPrograms(h, id);
+            SendDlgItemMessageW(h, id, CB_LIMITTEXT, 120, 0);
+            SetDlgItemTextW(h, id, (id == 217 ? sources.first : sources.second).c_str());
+        }
+        CheckDlgButton(h, 226, sources.other);
         auto list = [&](int id, initializer_list<const wchar_t *> values, int index) {
             for (auto value : values)
                 SendDlgItemMessageW(h, id, CB_ADDSTRING, 0, (LPARAM)value);
@@ -89,6 +97,8 @@ INT_PTR CALLBACK settings(HWND h, UINT msg, WPARAM w, LPARAM) {
     if (msg != WM_COMMAND)
         return FALSE;
     auto id = LOWORD(w), code = HIWORD(w);
+    if ((id == 217 || id == 225) && code == CBN_DROPDOWN)
+        fillPrograms(h, id);
     if (id == 219 && code == BN_CLICKED)
         updateStyle(h, IsDlgButtonChecked(h, 219));
     if (id == 214 && code == CBN_SELCHANGE) {
@@ -128,26 +138,25 @@ INT_PTR CALLBACK settings(HWND h, UINT msg, WPARAM w, LPARAM) {
                     tr(L"Проверьте значения", L"Check settings"), MB_ICONWARNING);
         return TRUE;
     }
-    wchar_t appName[260]{};
-    GetDlgItemTextW(h, 217, appName, 260);
+    auto program = [&](int id) {
+        wchar_t text[260]{};
+        GetDlgItemTextW(h, id, text, 260);
+        auto name = trimmed(text);
+        if (name == tr(L"(нет)", L"(none)"))
+            return wstring();
+        if (!name.empty() && _wcsicmp(fs::path(name).extension().c_str(), L".exe"))
+            name += L".exe";
+        return name;
+    };
+    auto first = program(217), second = program(225);
     if (selection(207) >= 3) {
-        wstring apps = appName;
-        auto separator = apps.find(L';');
-        auto good = [](const wstring &name) {
-            return name.find_first_of(L";\\/:*?<>|") == wstring::npos &&
-                   !_wcsicmp(fs::path(name).extension().c_str(), L".exe");
-        };
-        bool two = selection(207) == 4;
-        if (!IsDlgButtonChecked(h, 208) || two != (separator != wstring::npos) ||
-            !good(apps.substr(0, separator)) ||
-            (two && (!good(apps.substr(separator + 1)) ||
-                     !_wcsicmp(apps.substr(0, separator).c_str(), apps.substr(separator + 1).c_str())))) {
-            MessageBoxW(
-                h,
-                tr(L"Включите системный звук и укажите имя .exe. Для двух приложений используйте формат "
-                   L"cs2.exe;Discord.exe",
-                   L"Enable system audio and enter an .exe name. For two apps use cs2.exe;Discord.exe."),
-                L"Instant Replay", MB_ICONWARNING);
+        auto good = [](const wstring &name) { return name.find_first_of(L";\\/:*?<>|\"") == wstring::npos; };
+        if (!IsDlgButtonChecked(h, 208) || !good(first) || !good(second) ||
+            (selection(207) == 4 && !first.empty() && !_wcsicmp(first.c_str(), second.c_str()))) {
+            MessageBoxW(h,
+                        tr(L"Включите системный звук и выберите разные программы из списка или введите имя .exe.",
+                           L"Enable system audio and choose different programs or enter an .exe name."),
+                        L"Instant Replay", MB_ICONWARNING);
             return TRUE;
         }
     }
@@ -177,24 +186,13 @@ INT_PTR CALLBACK settings(HWND h, UINT msg, WPARAM w, LPARAM) {
             return TRUE;
         budget = needed;
     }
-    bool restart = live;
-    if (restart &&
-        MessageBoxW(h,
-                    tr(L"Применение настроек очистит текущий буфер и возобновит запись. Продолжить?",
-                       L"Applying settings will clear the current buffer and restart capture. Continue?"),
-                    L"Instant Replay", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES)
-        return TRUE;
-    if (!setStartup(IsDlgButtonChecked(h, 223))) {
-        MessageBoxW(h, tr(L"Не удалось изменить автозапуск.", L"Could not update startup shortcut."),
-                    L"Instant Replay", MB_ICONERROR);
-        return TRUE;
-    }
-    if (restart)
-        toggle();
-    bool ok = true;
+    struct Value {
+        const wchar_t *group, *key;
+        wstring value;
+    };
+    vector<Value> values;
     auto put = [&](const wchar_t *group, const wchar_t *key, wstring value) {
-        if (!WritePrivateProfileStringW(group, key, value.c_str(), ini.c_str()))
-            ok = false;
+        values.push_back({group, key, std::move(value)});
     };
     for (int i = 0; i < 3; i++)
         put(L"Hotkeys", keyNames[i], keys[i]);
@@ -202,7 +200,8 @@ INT_PTR CALLBACK settings(HWND h, UINT msg, WPARAM w, LPARAM) {
     put(L"General", L"Dark", flag(219));
     put(L"General", L"StartWithWindows", flag(223));
     put(L"General", L"StartBufferOnLaunch", flag(224));
-    put(L"Audio", L"Application", appName);
+    put(L"Audio", L"Application", second.empty() ? first : first + L";" + second);
+    put(L"Audio", L"RecordOther", flag(226));
     put(L"Video", L"Profile", to_wstring(selection(214)));
     put(L"Video", L"Preset", selection(214) == 0 ? L"P1" : selection(214) == 2 ? L"P5" : L"P2");
     put(L"Video", L"Encoder", engines[selection(215)]);
@@ -224,7 +223,37 @@ INT_PTR CALLBACK settings(HWND h, UINT msg, WPARAM w, LPARAM) {
     put(L"Audio", L"Microphone", flag(209));
     put(L"Audio", L"SystemVolume", to_wstring(sys));
     put(L"Audio", L"MicVolume", to_wstring(voice));
+    // These apply while recording; anything else needs a new capture and an empty buffer.
+    auto changed = [&](const Value &v) { return get(v.group, v.key) != v.value; };
+    bool restart = live && any_of(values.begin(), values.end(), [&](const Value &v) {
+                       wstring group = v.group, key = v.key;
+                       return group != L"General" && group != L"Hotkeys" && key != L"Application" &&
+                              key != L"RecordOther" && key != L"Microphone" && changed(v);
+                   });
+    if (restart &&
+        MessageBoxW(h,
+                    tr(L"Применение настроек очистит текущий буфер и возобновит запись. Продолжить?",
+                       L"Applying settings will clear the current buffer and restart capture. Continue?"),
+                    L"Instant Replay", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES)
+        return TRUE;
+    if (!setStartup(IsDlgButtonChecked(h, 223))) {
+        MessageBoxW(h, tr(L"Не удалось изменить автозапуск.", L"Could not update startup shortcut."),
+                    L"Instant Replay", MB_ICONERROR);
+        return TRUE;
+    }
+    if (restart)
+        toggle();
+    bool ok = true, voiceChanged = false;
+    for (auto &v : values) {
+        voiceChanged |= !wcscmp(v.key, L"Microphone") && changed(v);
+        if (!WritePrivateProfileStringW(v.group, v.key, v.value.c_str(), ini.c_str()))
+            ok = false;
+    }
+    audioVersion++;
+    bool voiceNow = mic; // Turned on or off from the tray.
     configure();
+    if (!voiceChanged)
+        mic = voiceNow;
     if (restart)
         toggle();
     if (!ok) {

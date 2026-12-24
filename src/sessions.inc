@@ -99,11 +99,36 @@ struct AppSessions {
         int count = 0;
         check(sessions->GetCount(&count));
     }
-    void refresh(DWORD first, DWORD next, int64_t now) {
+    // Starts and stops captures so that exactly these trees are recorded.
+    void keep(const set<DWORD> &wanted, int64_t now) {
+        for (auto &[pid, source] : other)
+            if (wanted.contains(pid)) {
+                source->gone = 0;
+                source->feed.set(true, pid);
+            } else if (!source->gone) {
+                source->feed.set(false);
+                source->gone = now;
+            }
+        erase_if(other, [&](auto &it) { return it.second->gone && now - it.second->gone > 1000000; });
+        for (auto pid : wanted)
+            if (!other.contains(pid)) {
+                auto source = make_unique<Source>();
+                source->feed.start(capacity);
+                source->feed.set(true, pid);
+                other[pid] = std::move(source);
+            }
+    }
+    // Without `others` nothing but the selected applications is captured.
+    void refresh(DWORD first, DWORD next, bool others, int64_t now) {
         secondPid = next;
         second.set(next, next);
         try {
             attach();
+            if (!others) {
+                keep({}, now);
+                publish();
+                return;
+            }
             Com<IAudioSessionEnumerator> sessions;
             check(manager->GetSessionEnumerator(&sessions.p));
             int count = 0;
@@ -145,22 +170,7 @@ struct AppSessions {
                 if (!covered)
                     wanted.insert(pid);
             }
-            for (auto &[pid, source] : other)
-                if (wanted.contains(pid)) {
-                    source->gone = 0;
-                    source->feed.set(true, pid);
-                } else if (!source->gone) {
-                    source->feed.set(false);
-                    source->gone = now;
-                }
-            erase_if(other, [&](auto &it) { return it.second->gone && now - it.second->gone > 1000000; });
-            for (auto pid : wanted)
-                if (!other.contains(pid)) {
-                    auto source = make_unique<Source>();
-                    source->feed.start(capacity);
-                    source->feed.set(true, pid);
-                    other[pid] = std::move(source);
-                }
+            keep(wanted, now);
         } catch (long) {
             forget();
         }
