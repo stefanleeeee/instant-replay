@@ -1,18 +1,18 @@
 ﻿Instant Replay • Windows 11 x64
 Распакуйте всё содержимое архива в одну доступную для записи папку. Запустите InstantReplay.exe. Щелчок по значку в трее открывает меню. По умолчанию захват выключен.
 
-Alt+Shift+F9 — начать или остановить мгновенный повтор. Остановка очищает память.
-Alt+Shift+F10 — сохранить доступный фрагмент в %USERPROFILE%\Videos\Replays.
-Alt+Shift+F8 — включить или выключить микрофон в текущей сессии.
+Ctrl+Alt+F9 — начать или остановить мгновенный повтор. Остановка очищает память.
+Ctrl+Alt+F10 — сохранить доступный фрагмент в %USERPROFILE%\Videos\Replays.
+Ctrl+Alt+F8 — включить или выключить микрофон в текущей сессии.
 Серый значок — ожидание, зелёный — запись, красный — ошибка. При наведении видны время и объём буфера. В диагностике можно экспортировать показатели рядом с EXE.
 
 В настройках выберите монитор, кодек и кодировщик. Auto пробует NVENC, AMF и Quick Sync. При ошибке проверьте поддержку выбранного кодека и попробуйте H.264. Смена параметров во время записи очищает буфер после подтверждения. Захватывается весь монитор, включая приватные окна.
 Performance — 15 Мбит/с, Balanced — 25, Quality — 40. Custom — вручную. RAM — оценка для закодированных данных без памяти процесса, драйвера и незавершённых сохранений.
 MP4 и MKV поддерживают общую дорожку, отдельные систему и микрофон, оба варианта вместе или четыре дорожки mix / app-1 / other / mic-1. Для последнего режима введите имя одного приложения, например Discord.exe. Если процесс не запущен, отдельная дорожка пуста. При монтаже отключайте mix для исключения двойного звука.
-Режим пяти дорожек — mix, app-1, app-2, other, mic-1. Введите два имени через точку с запятой, например cs2.exe;Discord.exe. Прочие приложения определяются на стандартном устройстве с задержкой до 2 с, системные звуки без процесса могут отсутствовать.
+Режим пяти дорожек — mix, app-1, app-2, other, mic-1. Введите два имени через точку с запятой, например cs2.exe;Discord.exe. В режимах на 4 и 5 дорожек в other собираются программы со стандартного устройства; системные звуки без процесса и самое начало звука только что запущенной программы могут отсутствовать.
 Для изменения сочетания клавиш нажмите его в соответствующем поле. Автозапуск создаёт ярлык текущего пользователя только после включения в настройках. Перед переносом программы отключите его.
 Квадратное видео может отображаться в 16:9 по метаданным. При смене разрешения проигрыватель должен поддерживать изменение параметров видео внутри файла. На переходе возможен короткий пропуск.
 
 English
-Extract all files to one writable folder. Start InstantReplay.exe and open the tray menu. Settings (Настройки) → Language (Язык) → English → Save (Сохранить). Capture is off on first launch. Alt+Shift+F9 starts or clears the buffer, Alt+Shift+F10 saves a clip, Alt+Shift+F8 toggles the mic. The full display and system audio may include private content. The fourth audio mode isolates a single process tree by executable name. For five tracks enter two process names separated by a semicolon, e.g. cs2.exe;Discord.exe. Disable mix when editing the individual tracks. See THIRD_PARTY.md for notices.
+Extract all files to one writable folder. Start InstantReplay.exe and open the tray menu. Settings (Настройки) → Language (Язык) → English → Save (Сохранить). Capture is off on first launch. Ctrl+Alt+F9 starts or clears the buffer, Ctrl+Alt+F10 saves a clip, Ctrl+Alt+F8 toggles the mic. The full display and system audio may include private content. The fourth audio mode isolates a single process tree by executable name. For five tracks enter two process names separated by a semicolon, e.g. cs2.exe;Discord.exe. Disable mix when editing the individual tracks. See THIRD_PARTY.md for notices.
 

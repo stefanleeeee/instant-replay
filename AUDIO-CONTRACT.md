@@ -59,7 +59,7 @@ Later modes keep the same order: `mix`, all `app-N`, `other`, all `mic-N`.
 
 ## `mix` is not always the exact sum
 
-- **Five tracks:** `mix` is taken from the whole output device, while `app-1`, `app-2` and `other` come from separate captures per process. `mix` can hold sound that is in no other track: protected streams, system sounds without a process, an application in its first two seconds.
+- **Four and five tracks:** `mix` is taken from the whole output device, while `app-N` and `other` come from separate captures per process. `mix` can hold sound that is in no other track: protected streams, system sounds without a process, the first moments of a program that has just been started. The separate captures are aligned with `mix` to about 5 ms, not to the sample.
 - Each track is limited to the range −1…1 on its own, so loud places of `mix` can be clipped where the separate tracks are not.
 
 So `mix` is the reference for "what was heard", and the separate tracks are for editing. A reader must not check for `mix` by comparing the sound.

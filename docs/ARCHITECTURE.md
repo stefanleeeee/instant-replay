@@ -20,10 +20,10 @@ The program is a **single translation unit**. `src/main.cpp` includes the `.inc`
 
 | File | Contents |
 |---|---|
-| `src/main.cpp` | Globals, INI helpers (`get`, `num`, `yes`), `check()`, `Com<T>`, `us()`. `Screen` (capture), `Ring`/`Input` (audio sources), `AudioCapture` (audio thread), `Codec`, `Job` (muxing a clip), `History` (the RAM buffer), `record()` (capture loop), `worker()` (restart loop), the tray window procedure, `wWinMain` and the test modes. |
+| `src/main.cpp` | Globals, INI helpers (`get`, `num`, `yes`), `check()`, `Com<T>`, `us()`. `Screen` (capture), `Ring`/`Input`/`Feed` (audio sources), `AudioCapture` (chooses what they record), `Codec`, `Job` (muxing a clip), `History` (the RAM buffer), `record()` (capture loop), `worker()` (restart loop), the tray window procedure, `wWinMain` and the test modes. |
 | `src/profile.inc` | Capture-loop profiler core: `Stage`, `LoopStats`, `Profiler prof`, `Span`. Included right after `us()`. |
 | `src/process_audio.inc` | Process tree lookup (`processTree`) and per-process loopback activation (`processClient`, `ActivateAudioInterfaceAsync`). The interfaces are declared by hand because older MinGW headers lack them. |
-| `src/sessions.inc` | `AppSessions`: the `other` track and the second application for the five-track mode. Groups active audio sessions by process tree. |
+| `src/sessions.inc` | `AppSessions`: the `other` track for four and five tracks and the second application. Groups audio sessions, silent ones included, by process tree; `SessionWatch` reports new ones. |
 | `src/video.inc` | `VideoPath`: picks an encoder, opens it and sets up the frame route (D3D11, QSV mapping or CPU `swscale`). Encoder names `engines[]`, `formats[]`. Pipeline depth `Pipeline`. |
 | `src/sampler.inc` | Optional profiler thread (`[Diagnostics] Profile=true`): PDH GPU engine load, NVML PCIe throughput, CSV output, the diagnostics summary. |
 | `src/ui.inc` | Language (`tr`), hotkeys, startup shortcut, settings helpers, `vramMB`, `sampleStats`, the diagnostics dialog. |
@@ -39,7 +39,8 @@ The program is a **single translation unit**. `src/main.cpp` includes the `.inc`
 | UI (main) | `wWinMain` | Tray icon, hotkeys, settings and diagnostics dialogs. COM STA. Timer 43 refreshes stats every second. |
 | Capture | `toggle()` → `worker()` | `record()`: frame pacing, capture, conversion, audio mixing and AAC, `History`. Restarts `record()` after errors. MMCSS task "Capture", COM MTA. |
 | Video encoder | `VideoEncoder` in `record()` | `avcodec_send_frame` and `receive_packet` for video, from a queue of 2 frames. Errors are rethrown on the capture thread. MMCSS task "Capture". |
-| Audio | `AudioCapture::start` in `record()` | Owns every WASAPI client, polls every 5 ms, refreshes process trees every 2 s, fills one `Ring` per source. MMCSS task "Audio". Not started in test modes. |
+| Audio finder | `AudioCapture::start` in `record()` | Finds the selected applications and the other programs every 2 s and when Windows reports a new session. Sets the target of every `Feed`. Not started in test modes. |
+| Audio feeds | `Feed::start`, one per source | Opens one WASAPI client and polls it every 5 ms into its `Ring`. MMCSS task "Audio". |
 | Writer | `wWinMain` | Takes snapshots from `jobs` and muxes them into files (`Job::write`). At most 3 saves are queued. |
 | Profiler sampler | `startProfiler()` | Only with `Profile=true`. Once a second: PDH, NVML, CSV row. |
 
@@ -64,11 +65,19 @@ Every iteration:
    - **D3D11.** The display adapter matches the encoder (NVIDIA + NVENC, AMD + AMF, Intel + QSV). The frame is copied, or converted to NV12 by `ID3D11VideoProcessor` (AMF, QSV), into the encoder's pool without leaving the GPU. For QSV, the D3D11 pool is mapped into a derived QSV pool (`av_hwframe_map`).
    - **System memory.** Any other case, or `[Capture] ForceSystemMemory=true`. The frame is copied into one of three staging textures and mapped one call later, so `Map` does not wait for the GPU. NVENC and AMF receive BGRA; QSV receives NV12 from `swscale`.
 4. **Hand-off.** `VideoPath::produce` makes a frame that owns its data: a reference to the pool texture (D3D11), a QSV mapping, or a copy from the mapped staging texture into a pooled buffer (`FramePool`, after `swscale` for QSV). `VideoEncoder::push` queues it; the capture thread blocks only when 2 frames are already waiting. The encoder thread encodes. NVENC and QSV hold `Pipeline` (3) frames; AMF holds up to 16 by default. The D3D11 device is multithread-protected because both threads use the immediate context.
-5. **Audio.** For every 1024 samples due at this tick, read a block from each `Ring`, mix the tracks (1, 2, 3, 4 or 5 tracks; see `record`) and encode AAC. Audio packets wait in `audioPending`.
-6. **Collect.** Finished video packets are moved into `History`. A clip starts on the first video keyframe; the GOP is one second. Audio packets follow once the video has reached their time, so `History` stays in time order and `trim` does not discard audio that belongs after a keyframe.
+5. **Audio.** Runs `AudioDelay` (0.2 s) behind the video, when every source has delivered. For every 1024 samples due, read the block for that moment from each `Ring`, mix the tracks (1, 2, 3, 4 or 5 tracks; see `record`) and encode AAC. Audio packets wait in `audioPending`.
+6. **Collect.** Finished video packets are moved into `History`. A clip starts on the first video keyframe; the GOP is one second. Audio packets never go in before the video has reached their time, so `trim` does not discard audio that belongs after a keyframe. A save waits for the sound of the requested frame and leaves out the later frames.
 7. **Buffer.** `History::trim` drops whole GOPs older than the duration or above the memory cap. `History::save` copies the packet lists (reference-counted) and queues a job for the writer.
 
 `History` holds a list of clips (`Job`). A new clip starts after every restart, for example on a resolution change. The writer joins clips into one file. For H.264 in MP4 with several clips, it uses `avc3` and in-band parameter sets.
+
+## Audio timing
+
+- `Ring` holds sound by position: QPC time in 1/48000 s, from the time stamps of `GetBuffer`. All tracks are read for the same moment, so an underrun leaves silence in place and does not move the rest.
+- Process loopback labels a sound 12-26 ms later than endpoint loopback; `ProcessLag` removes the middle of it. The rest, up to about 5 ms in tests, depends on when the client was opened.
+- `Input::place` joins packets. Beyond 2 ms of difference (clock drift) it stretches a packet by one sample; beyond 5 ms it treats the difference as lost sound.
+- Process loopback drops 10 ms blocks when it is not read in time, hence one thread per source.
+- "Everything except a process" loopback is not used: Windows interrupts it for up to 60 ms whenever any program starts or stops playing.
 
 ## Errors and logging
 

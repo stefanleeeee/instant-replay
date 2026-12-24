@@ -7,7 +7,7 @@
 bool english = false, dark = false;
 const wchar_t *tr(const wchar_t *ru, const wchar_t *en) { return english ? en : ru; }
 const wchar_t *keyNames[] = {L"SaveReplay", L"ToggleBuffer", L"ToggleMicrophone"};
-wstring shortcut(int i) { return get(L"Hotkeys", keyNames[i], (L"ALT+SHIFT+F" + to_wstring(10 - i)).c_str()); }
+wstring shortcut(int i) { return get(L"Hotkeys", keyNames[i], (L"CTRL+ALT+F" + to_wstring(10 - i)).c_str()); }
 bool bindKey(int i, wstring k) {
     CharUpperBuffW(k.data(), DWORD(k.size()));
     UINT mod = MOD_NOREPEAT;

@@ -32,8 +32,6 @@ Items that have been built but not run on the hardware they target.
 
 ## Robustness and features
 
-- [ ] Five tracks: `mix` runs 30-40 ms ahead of `app-N` and `other`, and the offset jumps while recording (measured 2026-12-24). The endpoint loopback and the process loopbacks have different delays, and every `Ring` starts empty, so an underrun inserts 0.7-10 ms of silence and moves that track for good. Place samples by the QPC position from `GetBuffer`, or start each ring with a cushion.
-- [ ] Five tracks: when an application starts to play, its sound is in `mix` at once but reaches `app-N` and `other` about 1 s later (up to 2 s, the refresh period). With `mix` muted in an editor that sound is lost. Session notifications instead of polling would shorten this.
-- [ ] Clock drift between audio devices and the frame clock. The rings cap latency at about 0.5 s, but over long sessions audio can slowly lead or lag the video.
+- [ ] Audio sync against the video: the sound now follows the Windows time stamps, but it has not been measured with a flash and a click.
 - [ ] Profiler and debug keys (`Profile`, `ForceSystemMemory`) apply only after a restart. Optionally re-read them when settings are saved.
 - [ ] Before a release from `dev`: bump the version in `CMakeLists.txt`, run `build_release.ps1` and `tools/check-release.ps1`, and update both READMEs.
