@@ -263,14 +263,20 @@ struct VideoEncoder {
     thread worker; // Last member: starts after the others exist.
     explicit VideoEncoder(AVCodecContext *context) : c(context) { worker = thread([this] { run(); }); }
     ~VideoEncoder() {
+        finish();
+        for (auto f : frames)
+            av_frame_free(&f);
+    }
+    // Only at segment end. Consume queued frames before sending the codec EOF.
+    void finish() {
+        if (!worker.joinable())
+            return;
         {
             lock_guard l(lock);
             stop = true;
         }
         wake.notify_all();
         worker.join();
-        for (auto f : frames)
-            av_frame_free(&f);
     }
     // Takes ownership of f. Blocks while the queue is full; throws the encoder's error.
     void push(AVFrame *f) {
@@ -301,11 +307,11 @@ struct VideoEncoder {
             {
                 unique_lock l(lock);
                 wake.wait(l, [&] { return stop || !frames.empty(); });
-                if (stop)
-                    break;
-                f = frames.front();
-                frames.pop_front();
+                f = frames.empty() ? nullptr : frames.front();
+                if (f)
+                    frames.pop_front();
             }
+            const bool flushing = !f;
             space.notify_one();
             auto begin = us();
             long failed = 0;
@@ -317,7 +323,7 @@ struct VideoEncoder {
                     if (!p)
                         throw long(AVERROR(ENOMEM));
                     int r = avcodec_receive_packet(c, p.get());
-                    if (r == AVERROR(EAGAIN))
+                    if (r == AVERROR(EAGAIN) || (flushing && r == AVERROR_EOF))
                         break;
                     check(r);
                     done.push_back(std::move(p));
@@ -333,7 +339,7 @@ struct VideoEncoder {
                     packets.push_back(std::move(p));
                 error = failed;
             }
-            if (failed) {
+            if (failed || flushing) {
                 space.notify_all();
                 break;
             }

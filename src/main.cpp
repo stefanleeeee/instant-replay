@@ -764,14 +764,14 @@ void record(History &history) {
         prof.live.encoded += p->size;
         history.clips.back().packets.push_back(p);
     };
-    auto encodeAudio = [&](Codec &enc, int i) {
-        check(avcodec_send_frame(enc.c, enc.f));
+    auto encodeAudio = [&](Codec &enc, int i, bool flush = false) {
+        check(avcodec_send_frame(enc.c, flush ? nullptr : enc.f));
         for (;;) {
             Packet p(av_packet_alloc(), [](auto *p) { av_packet_free(&p); });
             if (!p)
                 throw long(AVERROR(ENOMEM));
             int r = avcodec_receive_packet(enc.c, p.get());
-            if (r == AVERROR(EAGAIN))
+            if (r == AVERROR(EAGAIN) || (flush && r == AVERROR_EOF))
                 break;
             check(r);
             p->stream_index = i;
@@ -807,6 +807,16 @@ void record(History &history) {
             audioPending.pop_front();
         }
     };
+    auto finishSegment = [&] {
+        encoder.finish();
+        for (int n = 0; n < tracks; ++n)
+            encodeAudio(audio[n], n + 1, true);
+        collect();
+        history.trim(us() - (sec + 1) * 1000000LL, limit);
+        history.save();
+    };
+    int64_t saveAt = -1;
+    try {
     while (live) {
         auto now = us();
         auto wait = start + tick * 1000000 / fps - now;
@@ -942,10 +952,22 @@ void record(History &history) {
             if (tick >= fps * 121)
                 live = false;
         }
-        history.save();
+        // A hotkey must include the frame currently being captured. Keep encoding
+        // while waiting for its packet, without closing a running encoder.
+        if (saves > 0 && saveAt < 0)
+            saveAt = tick;
+        if (live && saveAt >= 0 && videoNext > saveAt) {
+            history.save();
+            saveAt = -1;
+        }
         prof.add(Buffer, us() - bufferStart);
         tick++;
     }
+    } catch (long) {
+        finishSegment();
+        throw;
+    }
+    finishSegment();
 }
 
 void worker() {
