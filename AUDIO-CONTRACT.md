@@ -2,7 +2,9 @@
 
 Version 1, 2026-12-24. How Instant Replay (the **writer**) names the audio tracks of a clip, and how [premier-slop](https://github.com/MrMinyUkho/premier-slop) (the **reader**, a player and editor) understands them. Change this file first, then the code on either side.
 
-**Status:** agreed, not implemented yet. Instant Replay still writes the [old names](#old-names). premier-slop 1.0.0 only knows that a first track called `Mix` or `mix` must not be added to the others.
+**Status:** premier-slop follows it since 1.0.0. Instant Replay does not write these names yet.
+
+The names used before this contract (`Mix`, `Application`, `App 1`, `App 2`, `Other apps`, `System`, `Microphone`) have no special meaning: such clips are ordinary files with several tracks.
 
 ## Track names
 
@@ -53,7 +55,7 @@ Later modes keep the same order: `mix`, all `app-N`, `other`, all `mic-N`.
 3. Viewing: `mix` if there is one, otherwise the sum of all tracks.
 4. Editing and export: `mix` is muted at first, the other tracks play. The user can unmute it.
 5. An unknown name is an ordinary track. If no name is known, it is an ordinary file: all tracks are added.
-6. Compare without case and accept the old names.
+6. Compare names exactly, case included. Only the names of the fields differ between containers.
 
 ## `mix` is not always the exact sum
 
@@ -61,18 +63,6 @@ Later modes keep the same order: `mix`, all `app-N`, `other`, all `mic-N`.
 - Each track is limited to the range −1…1 on its own, so loud places of `mix` can be clipped where the separate tracks are not.
 
 So `mix` is the reference for "what was heard", and the separate tracks are for editing. A reader must not check for `mix` by comparing the sound.
-
-## Old names
-
-Clips that already exist keep these names. A reader accepts them forever.
-
-| Old | New |
-|---|---|
-| `Mix` | `mix` |
-| `Application`, `App 1` | `app-1` |
-| `App 2` | `app-2` |
-| `Other apps`, `System` | `other` |
-| `Microphone` | `mic-1` |
 
 ## To do in Instant Replay
 
