@@ -12,9 +12,9 @@ Extract the complete portable ZIP into a writable folder. Run **InstantReplay.ex
 
 | Default | Action |
 |---|---|
-| Alt+F9 | Start replay or stop and clear the unsaved buffer |
-| Alt+F10 | Save the available replay to `%USERPROFILE%\Videos\Replays` |
-| Alt+F8 | Toggle microphone capture for this session |
+| Alt+Shift+F9 | Start replay or stop and clear the unsaved buffer |
+| Alt+Shift+F10 | Save the available replay to `%USERPROFILE%\Videos\Replays` |
+| Alt+Shift+F8 | Toggle microphone capture for this session |
 
 Select **Настройки → Язык → English → Сохранить** to switch languages. To rebind a shortcut, focus its box and press a modified letter, number or function key. Saving settings during capture requires confirmation and clears the buffer. The tray shows idle (grey), capturing (green) or error (red). Hover for buffer usage. Diagnostics can export a local report without names or paths.
 

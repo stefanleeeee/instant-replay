@@ -1,9 +1,9 @@
 ﻿Instant Replay • Windows 11 x64
 Распакуйте всё содержимое архива в одну доступную для записи папку. Запустите InstantReplay.exe. Щелчок по значку в трее открывает меню. По умолчанию захват выключен.
 
-Alt+F9 — начать или остановить мгновенный повтор. Остановка очищает память.
-Alt+F10 — сохранить доступный фрагмент в %USERPROFILE%\Videos\Replays.
-Alt+F8 — включить или выключить микрофон в текущей сессии.
+Alt+Shift+F9 — начать или остановить мгновенный повтор. Остановка очищает память.
+Alt+Shift+F10 — сохранить доступный фрагмент в %USERPROFILE%\Videos\Replays.
+Alt+Shift+F8 — включить или выключить микрофон в текущей сессии.
 Серый значок — ожидание, зелёный — запись, красный — ошибка. При наведении видны время и объём буфера. В диагностике можно экспортировать показатели рядом с EXE.
 
 В настройках выберите монитор, кодек и кодировщик. Auto пробует NVENC, AMF и Quick Sync. При ошибке проверьте поддержку выбранного кодека и попробуйте H.264. Смена параметров во время записи очищает буфер после подтверждения. Захватывается весь монитор, включая приватные окна.
@@ -14,5 +14,5 @@ MP4 и MKV поддерживают общую дорожку, отдельны�
 Квадратное видео может отображаться в 16:9 по метаданным. При смене разрешения проигрыватель должен поддерживать изменение параметров видео внутри файла. На переходе возможен короткий пропуск.
 
 English
-Extract all files to one writable folder. Start InstantReplay.exe and open the tray menu. Settings (Настройки) → Language (Язык) → English → Save (Сохранить). Capture is off on first launch. Alt+F9 starts or clears the buffer, Alt+F10 saves a clip, Alt+F8 toggles the mic. The full display and system audio may include private content. The fourth audio mode isolates a single process tree by executable name. For five tracks enter two process names separated by a semicolon, e.g. cs2.exe;Discord.exe. Disable mix when editing the individual tracks. See THIRD_PARTY.md for notices.
+Extract all files to one writable folder. Start InstantReplay.exe and open the tray menu. Settings (Настройки) → Language (Язык) → English → Save (Сохранить). Capture is off on first launch. Alt+Shift+F9 starts or clears the buffer, Alt+Shift+F10 saves a clip, Alt+Shift+F8 toggles the mic. The full display and system audio may include private content. The fourth audio mode isolates a single process tree by executable name. For five tracks enter two process names separated by a semicolon, e.g. cs2.exe;Discord.exe. Disable mix when editing the individual tracks. See THIRD_PARTY.md for notices.
 
