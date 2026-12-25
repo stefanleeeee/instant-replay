@@ -16,8 +16,10 @@ if($LASTEXITCODE){throw "compile"}
 if($LASTEXITCODE){throw "install"}
 if($Mode -eq "Release"){
  New-Item -ItemType Directory -Force dist/InstantReplay | Out-Null
- Copy-Item build/packageRelease/* dist/InstantReplay -Exclude config.ini -Recurse -Force
+ # Logs and reports appear in the package folder if the program was started there.
+ $created="*.log","*.csv","Report-*"
+ Copy-Item build/packageRelease/* dist/InstantReplay -Exclude (@("config.ini")+$created) -Recurse -Force
  if(!(Test-Path dist/InstantReplay/config.ini)){Copy-Item config.ini dist/InstantReplay}
- Compress-Archive build/packageRelease/* dist/InstantReplay_Portable.zip -Force
+ Compress-Archive (Get-ChildItem build/packageRelease -Exclude $created).FullName dist/InstantReplay_Portable.zip -Force
  (Get-FileHash dist/InstantReplay_Portable.zip).Hash + "  InstantReplay_Portable.zip" | Set-Content dist/InstantReplay_Portable.zip.sha256 -Encoding ascii
 }
