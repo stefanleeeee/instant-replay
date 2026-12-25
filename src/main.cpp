@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d10.h>
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -76,6 +77,7 @@ int64_t us() {
 }
 thread_local const char *stage = "start"; // Current step, for the log
 #include "profile.inc"
+#include "cursor.inc"
 // Size of the picture the player sees on this display. DXGI only knows the current mode, which a
 // fullscreen game may have changed: the image is stretched later, on its way to the panel.
 // Uses the resolution set in Windows, which a game does not touch, or the panel's own one if
@@ -115,15 +117,29 @@ struct Screen {
     Com<ID3D11Device> d;
     Com<ID3D11DeviceContext> c;
     Com<IDXGIOutputDuplication> dup;
-    Com<ID3D11Texture2D> vpSource;
+    Com<ID3D11Texture2D> image; // The captured picture with the pointer drawn on it
+    Cursor cursor;
     Com<ID3D11VideoProcessorInputView> vpView;
     Com<ID3D11VideoDevice> videoDevice;
     Com<ID3D11VideoContext> videoContext;
     Com<ID3D11VideoProcessorEnumerator> enumVP;
     Com<ID3D11VideoProcessor> processor;
+    void initImage() {
+        if (image.p)
+            return;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = sw;
+        td.Height = sh;
+        td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        check(d->CreateTexture2D(&td, nullptr, &image.p));
+        cursor.init(d.p, image.p);
+    }
     void initVP() {
         if (processor.p)
             return;
+        initImage();
         check(d->QueryInterface(IID_PPV_ARGS(&videoDevice.p)));
         check(c->QueryInterface(IID_PPV_ARGS(&videoContext.p)));
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
@@ -137,28 +153,21 @@ struct Screen {
         check(videoDevice->CreateVideoProcessorEnumerator(&desc, &enumVP.p));
         check(videoDevice->CreateVideoProcessor(enumVP.p, 0, &processor.p));
         videoContext->VideoProcessorSetStreamAutoProcessingMode(processor.p, 0, FALSE);
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = sw;
-        td.Height = sh;
-        td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        check(d->CreateTexture2D(&td, nullptr, &vpSource.p));
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
         in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        check(videoDevice->CreateVideoProcessorInputView(vpSource.p, enumVP.p, &in, &vpView.p));
+        check(videoDevice->CreateVideoProcessorInputView(image.p, enumVP.p, &in, &vpView.p));
     }
-    void transfer(AVFrame *f, ID3D11Texture2D *source) {
+    void transfer(AVFrame *f) {
         auto dest = (ID3D11Texture2D *)f->data[0];
         auto slice = UINT((uintptr_t)f->data[1]);
         if (!processor.p) {
-            c->CopySubresourceRegion(dest, slice, 0, 0, 0, source, 0, nullptr);
+            c->CopySubresourceRegion(dest, slice, 0, 0, 0, image.p, 0, nullptr);
             return;
         }
-        process(dest, slice, source);
+        process(dest, slice);
     }
     // Converts the colour format and stretches the frame on the GPU that owns the display.
-    void process(ID3D11Texture2D *dest, UINT slice, ID3D11Texture2D *source) {
+    void process(ID3D11Texture2D *dest, UINT slice) {
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
         D3D11_TEXTURE2D_DESC td;
         dest->GetDesc(&td);
@@ -169,7 +178,6 @@ struct Screen {
         } else
             out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
         Com<ID3D11VideoProcessorOutputView> ov;
-        c->CopyResource(vpSource.p, source);
         check(videoDevice->CreateVideoProcessorOutputView(dest, enumVP.p, &out, &ov.p));
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
@@ -181,7 +189,7 @@ struct Screen {
     int w = 1080, h = 1080;   // Size of the video.
     int sw = 1080, sh = 1080; // Size of the captured image, different when it is stretched.
     bool stretched() const { return w != sw || h != sh; }
-    bool mapped = false;
+    bool mapped = false; // A frame has been delivered.
     void init() {
         if (testing)
             return;
@@ -310,7 +318,13 @@ struct Screen {
             return mapped;
         }
         check(hr);
-        if (!mapped || info.LastPresentTime.QuadPart) {
+        initImage();
+        const bool fresh = !mapped || info.LastPresentTime.QuadPart;
+        // The pointer can also move or change alone, without a new image.
+        const bool pointer = info.LastMouseUpdateTime.QuadPart || info.PointerShapeBufferSize;
+        const bool wasDrawn = cursor.drawn.right > 0;
+        size_t frameBytes = size_t(w) * h * 4, sourceBytes = size_t(sw) * sh * 4;
+        if (fresh) {
             Com<ID3D11Texture2D> src;
             {
                 Span span(Acquire);
@@ -324,17 +338,26 @@ struct Screen {
                 throw long(DXGI_ERROR_INVALID_CALL);
             }
             prof.live.fresh++;
-            size_t frameBytes = size_t(w) * h * 4, sourceBytes = size_t(sw) * sh * 4;
+            prof.live.onDevice += sourceBytes;
+            Span span(Copy);
+            c->CopyResource(image.p, src.p);
+            cursor.drawn = {};
+        } else if (pointer)
+            cursor.restore(c.p, image.p);
+        if (pointer)
+            cursor.update(d.p, dup.p, info);
+        release();
+        if (fresh || pointer)
+            cursor.draw(c.p, image.p, sw, sh);
+        if (fresh || (pointer && (wasDrawn || cursor.drawn.right > 0))) {
             if (gpu) {
                 {
                     Span span(Copy);
                     av_frame_unref(v);
                     check(av_hwframe_get_buffer(gpu, v, 0));
-                    transfer(v, src.p);
+                    transfer(v);
                 }
-                // The video processor path first copies into its own source texture.
-                prof.live.onDevice += processor.p ? sourceBytes + frameBytes : frameBytes;
-                release();
+                prof.live.onDevice += frameBytes;
                 mapped = true;
                 return true;
             }
@@ -345,23 +368,20 @@ struct Screen {
             {
                 Span span(Copy);
                 if (full.p)
-                    process(full.p, 0, src.p);
-                c->CopyResource(staging[next].p, full.p ? full.p : src.p);
+                    process(full.p, 0);
+                c->CopyResource(staging[next].p, full.p ? full.p : image.p);
             }
             prof.live.toHost += frameBytes;
             if (full.p)
-                prof.live.onDevice += sourceBytes + frameBytes;
-            release();
+                prof.live.onDevice += frameBytes;
             if (!mapped) {
                 present(v, next); // First frame: nothing older to show, so wait for this copy.
                 return true;
             }
             presentPending(v);
             pending = next;
-        } else {
-            release();
+        } else
             presentPending(v);
-        }
         return true;
     }
 };
@@ -1421,6 +1441,71 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     }
     return DefWindowProcW(h, msg, w, l);
 }
+// Draws every kind of pointer on the red and green test picture, partly outside of it, and
+// checks the pixels. Returns 0, or 6 and more for what is wrong.
+int cursorTest(Screen &sc) {
+    const unsigned red = 0xc81e14, green = 0x1ec814;
+    Com<ID3D11Texture2D> copy;
+    D3D11_TEXTURE2D_DESC td{};
+    sc.image->GetDesc(&td);
+    td.BindFlags = 0;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    check(sc.d->CreateTexture2D(&td, nullptr, &copy.p));
+    auto matches = [&](int x, int y, unsigned want) {
+        sc.c->CopyResource(copy.p, sc.image.p);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        check(sc.c->Map(copy.p, 0, D3D11_MAP_READ, 0, &m));
+        auto p = (const uint8_t *)m.pData + y * m.RowPitch + x * 4;
+        bool same = true;
+        for (int n = 0; n < 3; n++)
+            same &= abs(p[n] - int(want >> 8 * n & 255)) <= 1;
+        sc.c->Unmap(copy.p, 0);
+        return same;
+    };
+    auto &cursor = sc.cursor;
+    auto show = [&](int x, int y) {
+        cursor.restore(sc.c.p, sc.image.p);
+        cursor.x = x;
+        cursor.y = y;
+        cursor.visible = true;
+        cursor.draw(sc.c.p, sc.image.p, sc.sw, sc.sh);
+    };
+    const int right = sc.sw - 2, bottom = sc.sh - 2;
+    // Four columns: black, white, the screen unchanged, the screen inverted.
+    const uint8_t masks[8]{0x3f, 0x3f, 0x3f, 0x3f, 0x5f, 0x5f, 0x5f, 0x5f};
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO info{DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, 8, 8, 1, {}};
+    cursor.setShape(sc.d.p, info, masks);
+    show(10, 20);
+    if (!matches(10, 20, 0) || !matches(11, 23, 0xffffff) || !matches(12, 20, red) ||
+        !matches(13, 20, red ^ 0xffffff) || !matches(10, 24, red))
+        return 6;
+    show(right, bottom); // Moved: the old place is restored, the rest is cut off at the corner.
+    if (!matches(10, 20, red) || !matches(13, 20, red) || !matches(right, bottom, 0) ||
+        !matches(right + 1, bottom + 1, 0xffffff))
+        return 7;
+    show(-1, -1);
+    if (!matches(right, bottom, green) || !matches(0, 0, 0xffffff) || !matches(2, 2, red ^ 0xffffff))
+        return 8;
+    // Colour with opacity: opaque blue, half white, transparent.
+    unsigned colours[3]{0xff0000ff, 0x80ffffff, 0x00ffffff};
+    cursor.restore(sc.c.p, sc.image.p);
+    info = {DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, 3, 1, 12, {}};
+    cursor.setShape(sc.d.p, info, (const uint8_t *)colours);
+    show(40, 40);
+    if (!matches(40, 40, 0x0000ff) || !matches(41, 40, 0xe48f8a) || !matches(42, 40, red) || !matches(0, 0, red))
+        return 9;
+    // Colour with a mask: replaced, then inverted by the given bits.
+    unsigned masked[2]{0x00123456, 0xffff00ff};
+    cursor.restore(sc.c.p, sc.image.p);
+    info = {DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, 2, 1, 8, {}};
+    cursor.setShape(sc.d.p, info, (const uint8_t *)masked);
+    show(50, 50);
+    if (!matches(50, 50, 0x123456) || !matches(51, 50, red ^ 0xff00ff))
+        return 10;
+    cursor.restore(sc.c.p, sc.image.p);
+    return matches(50, 50, red) && matches(51, 50, red) ? 0 : 11;
+}
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
     wchar_t file[MAX_PATH];
     GetModuleFileNameW(nullptr, file, MAX_PATH);
@@ -1454,20 +1539,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
             auto pixels = make_unique<unsigned[]>(size_t(sc.sw) * sc.sh);
             for (size_t i = 0; i < size_t(sc.sw) * sc.sh; i++)
                 pixels[i] = int(i % sc.sw) < sc.sw / 2 ? 0xffc81e14 : 0xff1ec814;
-            D3D11_TEXTURE2D_DESC td{};
-            td.Width = sc.sw;
-            td.Height = sc.sh;
-            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            td.MipLevels = td.SampleDesc.Count = td.ArraySize = 1;
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            Com<ID3D11Texture2D> src;
-            check(sc.d->CreateTexture2D(&td, nullptr, &src.p));
-            sc.c->UpdateSubresource(src.p, 0, nullptr, pixels.get(), sc.sw * 4, 0);
+            sc.initImage();
+            sc.c->UpdateSubresource(sc.image.p, 0, nullptr, pixels.get(), sc.sw * 4, 0);
+            if (!pass) {
+                if (int wrong = cursorTest(sc))
+                    return wrong;
+            }
             if (pass == 2) {
                 if (!sc.stretched())
                     continue;
                 sc.ensureStaging();
-                sc.process(sc.full.p, 0, src.p);
+                sc.process(sc.full.p, 0);
                 sc.c->CopyResource(sc.staging[0].p, sc.full.p);
                 D3D11_MAPPED_SUBRESOURCE m{};
                 check(sc.c->Map(sc.staging[0].p, 0, D3D11_MAP_READ, 0, &m));
@@ -1494,7 +1576,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
                 auto f = path.source;
                 av_frame_unref(f);
                 check(av_hwframe_get_buffer(sc.gpu, f, 0));
-                sc.transfer(f, src.p);
+                sc.transfer(f);
                 AVFrame *frame = path.produce();
                 frame->pts = i;
                 int sent = avcodec_send_frame(video.c, frame);

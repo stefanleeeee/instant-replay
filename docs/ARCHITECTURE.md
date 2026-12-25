@@ -24,6 +24,7 @@ The program is a **single translation unit**. `src/main.cpp` includes the `.inc`
 | `src/profile.inc` | Capture-loop profiler core: `Stage`, `LoopStats`, `Profiler prof`, `Span`. Included right after `us()`. |
 | `src/process_audio.inc` | Process tree lookup (`processTree`) and per-process loopback activation (`processClient`, `ActivateAudioInterfaceAsync`). The interfaces are declared by hand because older MinGW headers lack them. |
 | `src/sessions.inc` | `AppSessions`: the `other` track for four and five tracks and the second application. Groups audio sessions, silent ones included, by process tree; `SessionWatch` reports new ones. |
+| `src/cursor.inc` | `Cursor`: draws the mouse pointer on the captured image with a small shader, for all three shape types Windows delivers. |
 | `src/video.inc` | `VideoPath`: picks an encoder, opens it and sets up the frame route (D3D11, QSV mapping or CPU `swscale`). Encoder names `engines[]`, `formats[]`. Pipeline depth `Pipeline`. |
 | `src/sampler.inc` | Optional profiler thread (`[Diagnostics] Profile=true`): PDH GPU engine load, NVML PCIe throughput, CSV output, the diagnostics summary. |
 | `src/ui.inc` | Language (`tr`), hotkeys, startup shortcut, settings helpers, `vramMB`, `sampleStats`, the diagnostics dialog. |
@@ -61,7 +62,7 @@ Hotkeys 1–3 and tray menu items share `WM_COMMAND` IDs: 1 save, 2 start/stop, 
 Every iteration:
 
 1. **Pacing.** Sleep until the tick for the configured FPS. Late ticks are encoded back to back, so timestamps stay contiguous and the file has a constant frame rate. Editors such as Kdenlive treat even one missing frame as variable frame rate. Only a stall longer than a quarter of a second skips ticks; those are counted in `drops`, and the profiler counts catch-up frames as `late`.
-2. **Capture.** `Screen::read` calls `AcquireNextFrame(0)`. With no new image the previous frame is encoded again, so output stays at a constant frame rate.
+2. **Capture.** `Screen::read` calls `AcquireNextFrame(0)`. With no new image the previous frame is encoded again, so output stays at a constant frame rate. A new image is copied into `Screen::image` and released at once, then `Cursor` draws the pointer there: Windows delivers it apart from the image. The pixels below the pointer are kept, because it can move without a new image. A pointer hidden by a game is not drawn.
    With `AspectRatioMode=Auto` the video has the size from `fullScreenSize`; when the display mode differs, `Screen::process` stretches the frame on the display adapter, on every route. See [CUSTOM-RESOLUTION.md](CUSTOM-RESOLUTION.md).
 3. **Route** (chosen once in `VideoPath::init`):
    - **D3D11.** The display adapter matches the encoder (NVIDIA + NVENC, AMD + AMF, Intel + QSV). The frame is copied, or converted to NV12 by `ID3D11VideoProcessor` (AMF, QSV), into the encoder's pool without leaving the GPU. For QSV, the D3D11 pool is mapped into a derived QSV pool (`av_hwframe_map`).
@@ -119,7 +120,7 @@ Test modes (run from a disposable folder with the DLLs and `config.ini`):
 | `--segment-test` | Short synthetic capture with simulated mode changes. Writes a clip to `test/` |
 | `--test` | 121 s synthetic capture, saves at 3 s, 4 s and the end |
 | `--cycle-test` | Starts and stops capture three times |
-| `--gpu-test` | Opens the D3D11 encoder route and encodes 40 frames, plain and stretched, and checks the stretched pixels (exit 3 if the route is not available, 5 if the pixels are wrong) |
+| `--gpu-test` | Opens the D3D11 encoder route and encodes 40 frames, plain and stretched, and checks the stretched pixels and the pointer (exit 3 if the route is not available, 5 if the stretched pixels are wrong, 6-11 for the pointer) |
 | `--display-test` | Opens the selected display three times |
 | `--audio-test` | Captures this process's own loopback while playing `tone.wav` |
 | `--probe` | Checks a real screen pixel and system audio (shows a small white window and beeps) |

@@ -6,7 +6,7 @@ add_executable(InstantReplay WIN32 src/main.cpp src/settings.rc "${CMAKE_CURRENT
 target_compile_features(InstantReplay PRIVATE cxx_std_20)
 target_compile_definitions(InstantReplay PRIVATE IR_VERSION=L\"${PROJECT_VERSION}\" UNICODE _UNICODE NOMINMAX)
 target_include_directories(InstantReplay PRIVATE src "${FF}/include")
-target_link_libraries(InstantReplay PRIVATE "${FF}/lib/avformat.lib" "${FF}/lib/avcodec.lib" "${FF}/lib/avutil.lib" "${FF}/lib/swscale.lib" d3d11 dxgi ole32 uuid shell32 winmm avrt comctl32 uxtheme dwmapi pdh psapi gdi32 advapi32)
+target_link_libraries(InstantReplay PRIVATE "${FF}/lib/avformat.lib" "${FF}/lib/avcodec.lib" "${FF}/lib/avutil.lib" "${FF}/lib/swscale.lib" d3d11 d3dcompiler dxgi ole32 uuid shell32 winmm avrt comctl32 uxtheme dwmapi pdh psapi gdi32 advapi32)
 if(MSVC)
  target_compile_options(InstantReplay PRIVATE /utf-8 /EHsc)
  set_target_properties(InstantReplay PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
