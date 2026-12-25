@@ -72,9 +72,6 @@ struct VideoPath {
         int kind = choice(formats, get(L"Video", L"Codec"));
         auto preset = get(L"Video", L"Preset", L"P2");
         int speed = preset.size() == 2 ? clamp(int(preset[1] - '0'), 1, 7) : 2;
-        auto ratio = sc.w == sc.h && _wcsicmp(get(L"Capture", L"AspectRatioMode").c_str(), L"Native")
-                         ? AVRational{16, 9}
-                         : AVRational{1, 1};
         source->width = sc.w;
         source->height = sc.h;
         source->format = AV_PIX_FMT_BGRA;
@@ -99,7 +96,7 @@ struct VideoPath {
                     auto c = v.c;
                     c->width = sc.w;
                     c->height = sc.h;
-                    c->sample_aspect_ratio = ratio;
+                    c->sample_aspect_ratio = {1, 1};
                     c->pix_fmt = direct    ? (engine == 3 ? AV_PIX_FMT_QSV : AV_PIX_FMT_D3D11)
                                  : engine == 3 ? AV_PIX_FMT_NV12
                                                : AV_PIX_FMT_BGRA;
@@ -130,6 +127,10 @@ struct VideoPath {
                         if (engine >= 2) {
                             sc.initVP();
                             framesCtx->sw_format = AV_PIX_FMT_NV12;
+                            ((AVD3D11VAFramesContext *)framesCtx->hwctx)->BindFlags =
+                                D3D11_BIND_RENDER_TARGET;
+                        } else if (sc.stretched()) {
+                            sc.initVP();
                             ((AVD3D11VAFramesContext *)framesCtx->hwctx)->BindFlags =
                                 D3D11_BIND_RENDER_TARGET;
                         }

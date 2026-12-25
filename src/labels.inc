@@ -8,7 +8,7 @@
 {308,L"FPS"},
 {309,L"Mbps"},
 {230,L"RAM"},
-{205,L"Display square frames at 16:9"},
+{205,L"Stretch games to the full screen"},
 {310,L"Audio · AAC"},
 {208,L"System audio"},
 {311,L"%"},

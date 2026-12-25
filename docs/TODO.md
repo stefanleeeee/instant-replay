@@ -32,7 +32,7 @@ Items that have been built but not run on the hardware they target.
 
 ## Robustness and features
 
-- [ ] **Fullscreen game at a custom 1080×1080 resolution is not recorded.** Cause unknown, also reported on `main`. Requirements (in Russian): [CUSTOM-RESOLUTION.md](CUSTOM-RESOLUTION.md).
+- [ ] **Fullscreen game at a custom 1080×1080 resolution.** Stretching is done and tested on NVIDIA. To do: check on the hybrid laptop where recording failed; the cause of that failure is unknown. Checklist (in Russian): [CUSTOM-RESOLUTION.md](CUSTOM-RESOLUTION.md).
 - [ ] Audio sync against the video: the sound now follows the Windows time stamps, but it has not been measured with a flash and a click.
 - [ ] Profiler and debug keys (`Profile`, `ForceSystemMemory`) apply only after a restart. Optionally re-read them when settings are saved.
 - [ ] Before a release from `dev`: bump the version in `CMakeLists.txt`, run `build_release.ps1` and `tools/check-release.ps1`, and update both READMEs.

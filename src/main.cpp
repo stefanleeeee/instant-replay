@@ -31,7 +31,8 @@ HWND win;
 atomic_bool live, stopAll, mic, testing;
 atomic_int saves, pending;
 atomic_ulong drops, mb, frames;
-atomic_int aw, ah, sound;
+atomic_int aw, ah, sound;        // Captured size, sound sources in use
+atomic_int vw, vh, displayVendor; // Size of the video, PCI vendor of the GPU the display is on
 // Scheduling boosts in effect: 1 = MMCSS on the capture thread, 2 = raised GPU thread priority.
 atomic_int boost;
 wstring get(const wchar_t *s, const wchar_t *k, const wchar_t *d = L"") {
@@ -73,7 +74,43 @@ int64_t us() {
     QueryPerformanceCounter(&t);
     return t.QuadPart / f * 1000000 + t.QuadPart % f * 1000000 / f;
 }
+thread_local const char *stage = "start"; // Current step, for the log
 #include "profile.inc"
+// Size of the picture the player sees on this display. DXGI only knows the current mode, which a
+// fullscreen game may have changed: the image is stretched later, on its way to the panel.
+// Uses the resolution set in Windows, which a game does not touch, or the panel's own one if
+// the shapes differ. The result is the same before, during and after the game.
+SIZE fullScreenSize(const wchar_t *device, SIZE current) {
+    DEVMODEW desktop{};
+    desktop.dmSize = sizeof(desktop);
+    if (!EnumDisplaySettingsW(device, ENUM_REGISTRY_SETTINGS, &desktop) || !desktop.dmPelsWidth ||
+        !desktop.dmPelsHeight || desktop.dmDisplayOrientation != DMDO_DEFAULT)
+        return current;
+    SIZE result{LONG(desktop.dmPelsWidth), LONG(desktop.dmPelsHeight)};
+    UINT32 paths = 0, modes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes))
+        return result;
+    vector<DISPLAYCONFIG_PATH_INFO> path(paths);
+    vector<DISPLAYCONFIG_MODE_INFO> mode(modes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, path.data(), &modes, mode.data(), nullptr))
+        return result;
+    for (UINT32 i = 0; i < paths; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
+                         path[i].sourceInfo.adapterId, path[i].sourceInfo.id};
+        DISPLAYCONFIG_TARGET_PREFERRED_MODE panel{};
+        panel.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, sizeof(panel),
+                        path[i].targetInfo.adapterId, path[i].targetInfo.id};
+        if (DisplayConfigGetDeviceInfo(&source.header) || _wcsicmp(source.viewGdiDeviceName, device) ||
+            DisplayConfigGetDeviceInfo(&panel.header) || !panel.width || !panel.height)
+            continue;
+        double shape = double(result.cx) * panel.height / (double(result.cy) * panel.width);
+        if (fabs(shape - 1) > .02)
+            result = {LONG(panel.width), LONG(panel.height)};
+        break;
+    }
+    return result;
+}
 struct Screen {
     Com<ID3D11Device> d;
     Com<ID3D11DeviceContext> c;
@@ -91,16 +128,18 @@ struct Screen {
         check(c->QueryInterface(IID_PPV_ARGS(&videoContext.p)));
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
         desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        desc.InputWidth = desc.OutputWidth = w;
-        desc.InputHeight = desc.OutputHeight = h;
+        desc.InputWidth = sw;
+        desc.InputHeight = sh;
+        desc.OutputWidth = w;
+        desc.OutputHeight = h;
         desc.InputFrameRate = desc.OutputFrameRate = {60, 1};
         desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
         check(videoDevice->CreateVideoProcessorEnumerator(&desc, &enumVP.p));
         check(videoDevice->CreateVideoProcessor(enumVP.p, 0, &processor.p));
         videoContext->VideoProcessorSetStreamAutoProcessingMode(processor.p, 0, FALSE);
         D3D11_TEXTURE2D_DESC td{};
-        td.Width = w;
-        td.Height = h;
+        td.Width = sw;
+        td.Height = sh;
         td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
         td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -116,6 +155,10 @@ struct Screen {
             c->CopySubresourceRegion(dest, slice, 0, 0, 0, source, 0, nullptr);
             return;
         }
+        process(dest, slice, source);
+    }
+    // Converts the colour format and stretches the frame on the GPU that owns the display.
+    void process(ID3D11Texture2D *dest, UINT slice, ID3D11Texture2D *source) {
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
         D3D11_TEXTURE2D_DESC td;
         dest->GetDesc(&td);
@@ -135,7 +178,9 @@ struct Screen {
     }
     AVBufferRef *gpu = nullptr;
     UINT vendor = 0;
-    int w = 1080, h = 1080;
+    int w = 1080, h = 1080;   // Size of the video.
+    int sw = 1080, sh = 1080; // Size of the captured image, different when it is stretched.
+    bool stretched() const { return w != sw || h != sh; }
     bool mapped = false;
     void init() {
         if (testing)
@@ -179,15 +224,21 @@ struct Screen {
                     boost &= ~2;
                 DXGI_OUTDUPL_DESC dd{};
                 dup->GetDesc(&dd);
-                w = dd.ModeDesc.Width;
-                h = dd.ModeDesc.Height;
+                w = sw = dd.ModeDesc.Width;
+                h = sh = dd.ModeDesc.Height;
+                displayVendor = vendor;
+                if (_wcsicmp(get(L"Capture", L"AspectRatioMode").c_str(), L"Native")) {
+                    auto full = fullScreenSize(od.DeviceName, {w, h});
+                    w = full.cx;
+                    h = full.cy;
+                }
                 return;
             }
         }
     }
     // System-memory path: copies rotate through three staging textures and each copy is mapped
     // on a later call, so Map seldom stalls on the GPU. Frames are delayed by one capture interval.
-    Com<ID3D11Texture2D> staging[3];
+    Com<ID3D11Texture2D> staging[3], full; // full: the stretched image before it is copied
     int shown = -1, pending = -1;
     void ensureStaging() {
         if (staging[0].p)
@@ -197,6 +248,12 @@ struct Screen {
         td.Height = h;
         td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
         td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (stretched()) {
+            initVP();
+            td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            check(d->CreateTexture2D(&td, nullptr, &full.p));
+            td.BindFlags = 0;
+        }
         td.Usage = D3D11_USAGE_STAGING;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         for (auto &t : staging)
@@ -259,8 +316,15 @@ struct Screen {
                 Span span(Acquire);
                 check(r->QueryInterface(IID_PPV_ARGS(&src.p)));
             }
+            // Copying between textures of different sizes does nothing and reports no error.
+            D3D11_TEXTURE2D_DESC actual;
+            src->GetDesc(&actual);
+            if (int(actual.Width) != sw || int(actual.Height) != sh) {
+                stage = "DXGI-size";
+                throw long(DXGI_ERROR_INVALID_CALL);
+            }
             prof.live.fresh++;
-            size_t frameBytes = size_t(w) * h * 4;
+            size_t frameBytes = size_t(w) * h * 4, sourceBytes = size_t(sw) * sh * 4;
             if (gpu) {
                 {
                     Span span(Copy);
@@ -269,7 +333,7 @@ struct Screen {
                     transfer(v, src.p);
                 }
                 // The video processor path first copies into its own source texture.
-                prof.live.onDevice += processor.p ? 2 * frameBytes : frameBytes;
+                prof.live.onDevice += processor.p ? sourceBytes + frameBytes : frameBytes;
                 release();
                 mapped = true;
                 return true;
@@ -280,9 +344,13 @@ struct Screen {
                 next++;
             {
                 Span span(Copy);
-                c->CopyResource(staging[next].p, src.p);
+                if (full.p)
+                    process(full.p, 0, src.p);
+                c->CopyResource(staging[next].p, full.p ? full.p : src.p);
             }
             prof.live.toHost += frameBytes;
+            if (full.p)
+                prof.live.onDevice += sourceBytes + frameBytes;
             release();
             if (!mapped) {
                 present(v, next); // First frame: nothing older to show, so wait for this copy.
@@ -749,7 +817,6 @@ void writer() {
     }
 }
 atomic_long err;
-thread_local const char *stage = "start";
 void eventLog(const char *event, long code) {
     auto path = fs::path(ini).parent_path() / L"InstantReplay.log";
     error_code ec;
@@ -759,9 +826,10 @@ void eventLog(const char *event, long code) {
         return;
     SYSTEMTIME t;
     GetLocalTime(&t);
-    fprintf(log, "%04d-%02d-%02d %02d:%02d:%02d.%03d %s %s 0x%08lX desktop=%dx%d capture=%dx%d\n", t.wYear,
+    fprintf(log, "%04d-%02d-%02d %02d:%02d:%02d.%03d %s %s 0x%08lX desktop=%dx%d capture=%dx%d video=%dx%d gpu=%04x\n", t.wYear,
             t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, event, stage, code,
-            GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), aw.load(), ah.load());
+            GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), aw.load(), ah.load(),
+            vw.load(), vh.load(), displayVendor.load());
     fclose(log);
 }
 fs::path outputFolder() {
@@ -826,13 +894,19 @@ struct History {
 };
 void record(History &history) {
     stage = "DXGI-init";
-    aw = ah = 0;
+    aw = ah = vw = vh = displayVendor = 0;
     Screen sc;
     sc.init();
     if (shortTest && history.clips.size() == 1)
         sc.w = 1920;
-    aw = sc.w;
-    ah = sc.h;
+    if (testing) {
+        sc.sw = sc.w;
+        sc.sh = sc.h;
+    }
+    aw = sc.sw;
+    ah = sc.sh;
+    vw = sc.w;
+    vh = sc.h;
     stage = "video-init";
     int fps = num(L"Capture", L"FPS", 60, 1, 60), sec = num(L"Replay", L"DurationSeconds", 120, 1, 600);
     size_t limit = size_t(num(L"Replay", L"MaxBufferMB", 512, 16, 4096)) << 20;
@@ -879,6 +953,7 @@ void record(History &history) {
     auto videoParams = v.params(), audioParams = audio[0].params();
     auto dir = testing ? fs::path(L"test") : outputFolder();
     int64_t start = us(), tick = 0, sample = 0;
+    const int64_t opened = start;
     bool started = false;
     // Video packets arrive from the encoder thread a few frames late. Audio packets wait in
     // audioPending until the video has caught up, so History stays in time order: trim cuts at
@@ -1029,6 +1104,10 @@ void record(History &history) {
             prof.live.late++;
         stage = "DXGI-frame";
         if (!sc.read(input, int(tick))) {
+            // A new duplication delivers the current image at once. Without it nothing would be
+            // recorded, so report the error and open the display again.
+            if (us() - opened > 3000000)
+                throw long(DXGI_ERROR_WAIT_TIMEOUT);
             Span span(Idle);
             Sleep(10);
             start = us();
@@ -1363,29 +1442,58 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
         return 0;
     }
     if (wstring(args) == L"--gpu-test") {
-        try {
+        // The display as it is, a square image stretched to the video, and the same through memory.
+        for (int pass = 0; pass < 3; pass++) try {
             Screen sc;
             sc.init();
-            Codec video;
-            VideoPath path;
-            path.init(sc, video, 60);
-            if (!sc.gpu)
-                return 3;
-            auto pixels = make_unique<unsigned[]>(size_t(sc.w) * sc.h);
+            if (pass)
+                sc.sw = sc.sh = 1080;
+            if (pass == 1 && !sc.stretched())
+                sc.sw = 1440;
+            // Left half red, right half green, to see where the pixels go.
+            auto pixels = make_unique<unsigned[]>(size_t(sc.sw) * sc.sh);
+            for (size_t i = 0; i < size_t(sc.sw) * sc.sh; i++)
+                pixels[i] = int(i % sc.sw) < sc.sw / 2 ? 0xffc81e14 : 0xff1ec814;
             D3D11_TEXTURE2D_DESC td{};
-            td.Width = sc.w;
-            td.Height = sc.h;
+            td.Width = sc.sw;
+            td.Height = sc.sh;
             td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
             td.MipLevels = td.SampleDesc.Count = td.ArraySize = 1;
             td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
             Com<ID3D11Texture2D> src;
             check(sc.d->CreateTexture2D(&td, nullptr, &src.p));
+            sc.c->UpdateSubresource(src.p, 0, nullptr, pixels.get(), sc.sw * 4, 0);
+            if (pass == 2) {
+                if (!sc.stretched())
+                    continue;
+                sc.ensureStaging();
+                sc.process(sc.full.p, 0, src.p);
+                sc.c->CopyResource(sc.staging[0].p, sc.full.p);
+                D3D11_MAPPED_SUBRESOURCE m{};
+                check(sc.c->Map(sc.staging[0].p, 0, D3D11_MAP_READ, 0, &m));
+                bool same = true;
+                for (int y : {0, sc.h / 2, sc.h - 1})
+                    for (int x : {0, sc.w / 2 - 8, sc.w / 2 + 8, sc.w - 1}) {
+                        auto p = (const uint8_t *)m.pData + y * m.RowPitch + x * 4;
+                        unsigned want = x < sc.w / 2 ? 0xc81e14 : 0x1ec814;
+                        for (int n = 0; n < 3; n++)
+                            same &= abs(p[n] - int(want >> 8 * n & 255)) <= 3;
+                    }
+                sc.c->Unmap(sc.staging[0].p, 0);
+                if (!same)
+                    return 5;
+                continue;
+            }
+            Codec video;
+            VideoPath path;
+            path.init(sc, video, 60);
+            if (!sc.gpu)
+                return 3;
             int count = 0;
             for (int i = 0; i < 40; i++) {
                 auto f = path.source;
                 av_frame_unref(f);
                 check(av_hwframe_get_buffer(sc.gpu, f, 0));
-                sc.c->UpdateSubresource(src.p, 0, nullptr, pixels.get(), sc.w * 4, 0);
                 sc.transfer(f, src.p);
                 AVFrame *frame = path.produce();
                 frame->pts = i;
@@ -1398,18 +1506,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
                     av_packet_unref(&pkt);
                 }
             }
-            return count ? 0 : 4;
+            if (!count)
+                return 4;
         } catch (long e) {
             return e;
         }
+        return 0;
     }
     if (wstring(args) == L"--display-test") {
         try {
             for (int i = 0; i < 3; i++) {
                 Screen sc;
                 sc.init();
-                aw = sc.w;
-                ah = sc.h;
+                aw = sc.sw;
+                ah = sc.sh;
+                vw = sc.w;
+                vh = sc.h;
                 stage = "DXGI-open";
                 eventLog("ready", 0);
             }

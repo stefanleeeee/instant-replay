@@ -285,11 +285,16 @@ void diagnostics(HWND h) {
     GetProcessMemoryInfo(GetCurrentProcess(), &mem, sizeof(mem));
     long gpu = vramMB();
     wchar_t report[1024];
+    int gpuVendor = displayVendor;
+    auto adapter = gpuVendor == 0x10de ? L"NVIDIA" : gpuVendor == 0x1002 ? L"AMD" : gpuVendor == 0x8086 ? L"Intel" : L"?";
+    auto size = to_wstring(aw) + L" × " + to_wstring(ah);
+    if (aw != vw || ah != vh)
+        size += L" → " + to_wstring(vw) + L" × " + to_wstring(vh);
     swprintf_s(report,
-               L"Instant Replay " IR_VERSION L"\nDXGI → %ls → %ls / %ls\n%d × %d     %d FPS\nCPU %.1f%%    "
+               L"Instant Replay " IR_VERSION L"\nDXGI %ls → %ls → %ls / %ls\n%ls     %d FPS\nCPU %.1f%%    "
                L"RAM %lu MiB    VRAM %ls\n%ls %lu     %ls %lu\n%ls %d s / %lu "
                L"MiB\n%ls %d\n%ls %ls   %ls %ls   App %ls\nMMCSS %ls   GPU priority %ls\nHRESULT 0x%08lX",
-               gpuRoute ? L"D3D11" : L"RAM", engines[backend], formats[codecId], aw.load(), ah.load(),
+               adapter, gpuRoute ? L"D3D11" : L"RAM", engines[backend], formats[codecId], size.c_str(),
                actualFps.load(), cpuPercent, (unsigned long)(mem.WorkingSetSize >> 20),
                gpu < 0 ? L"N/A" : (to_wstring(gpu) + L" MiB").c_str(), tr(L"Кадров", L"Frames"),
                frames.load(), tr(L"Пропущено", L"Dropped"), drops.load(), tr(L"Буфер", L"Buffer"),

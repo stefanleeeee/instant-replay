@@ -62,6 +62,7 @@ Every iteration:
 
 1. **Pacing.** Sleep until the tick for the configured FPS. Late ticks are encoded back to back, so timestamps stay contiguous and the file has a constant frame rate. Editors such as Kdenlive treat even one missing frame as variable frame rate. Only a stall longer than a quarter of a second skips ticks; those are counted in `drops`, and the profiler counts catch-up frames as `late`.
 2. **Capture.** `Screen::read` calls `AcquireNextFrame(0)`. With no new image the previous frame is encoded again, so output stays at a constant frame rate.
+   With `AspectRatioMode=Auto` the video has the size from `fullScreenSize`; when the display mode differs, `Screen::process` stretches the frame on the display adapter, on every route. See [CUSTOM-RESOLUTION.md](CUSTOM-RESOLUTION.md).
 3. **Route** (chosen once in `VideoPath::init`):
    - **D3D11.** The display adapter matches the encoder (NVIDIA + NVENC, AMD + AMF, Intel + QSV). The frame is copied, or converted to NV12 by `ID3D11VideoProcessor` (AMF, QSV), into the encoder's pool without leaving the GPU. For QSV, the D3D11 pool is mapped into a derived QSV pool (`av_hwframe_map`).
    - **System memory.** Any other case, or `[Capture] ForceSystemMemory=true`. The frame is copied into one of three staging textures and mapped one call later, so `Map` does not wait for the GPU. NVENC and AMF receive BGRA; QSV receives NV12 from `swscale`.
@@ -118,7 +119,7 @@ Test modes (run from a disposable folder with the DLLs and `config.ini`):
 | `--segment-test` | Short synthetic capture with simulated mode changes. Writes a clip to `test/` |
 | `--test` | 121 s synthetic capture, saves at 3 s, 4 s and the end |
 | `--cycle-test` | Starts and stops capture three times |
-| `--gpu-test` | Opens the D3D11 encoder route and encodes 40 frames (exit 3 if the route is not available) |
+| `--gpu-test` | Opens the D3D11 encoder route and encodes 40 frames, plain and stretched, and checks the stretched pixels (exit 3 if the route is not available, 5 if the pixels are wrong) |
 | `--display-test` | Opens the selected display three times |
 | `--audio-test` | Captures this process's own loopback while playing `tone.wav` |
 | `--probe` | Checks a real screen pixel and system audio (shows a small white window and beeps) |
