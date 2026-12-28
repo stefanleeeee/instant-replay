@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(InstantReplay VERSION 1.0.0 LANGUAGES CXX RC)
+project(InstantReplay VERSION 1.1.0 LANGUAGES CXX RC)
 file(GLOB FF "${CMAKE_SOURCE_DIR}/third_party/ffmpeg-*shared*")
 configure_file(src/version.rc.in version.rc @ONLY)
 add_executable(InstantReplay WIN32 src/main.cpp src/settings.rc "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
